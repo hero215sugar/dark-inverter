@@ -8,6 +8,7 @@ Invert any site's colors with just a click. Designed for sites that force white 
 
 Make sure to enable developer mode first.
 
+- Click `Code` → Download ZIP → Extract to a folder.
 - `brave://extensions` → **Load unpacked** → select the folder with the source code.
 - Click the **D** icon to toggle, or use `Alt + Shift + D`.
 
