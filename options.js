@@ -25,19 +25,15 @@ async function renderSites() {
 async function renderOverrides() {
   const { overrides = {} } = await chrome.storage.local.get("overrides");
   overrideList.innerHTML = "";
-
-  // Guard against old array format
   if (Array.isArray(overrides)) {
     overrideList.innerHTML = '<p class="empty">Old format detected. Clear storage and re-pick.</p>';
     return;
   }
-
   const origins = Object.keys(overrides);
   if (!origins.length) {
     overrideList.innerHTML = '<p class="empty">No overrides. Use "Pick element" in the popup.</p>';
     return;
   }
-
   for (const origin of origins) {
     const h3 = document.createElement("h3");
     h3.style.cssText = "font-size:13px; margin:12px 0 6px; color:#888;";
@@ -46,33 +42,63 @@ async function renderOverrides() {
 
     const items = overrides[origin];
     for (let i = 0; i < items.length; i++) {
-	  const o = items[i];
-	  const div = document.createElement("div");
-	  div.className = "override";
-	  div.innerHTML = `<span>${o.selector}</span>`;
+      const o = items[i];
+      const div = document.createElement("div");
+      div.className = "override";
 
-	  const t = document.createElement("div");
-	  t.className = "toggle" + (o.enabled ? " on" : "");
-	  t.addEventListener("click", async () => {
-		o.enabled = !o.enabled;
-		t.classList.toggle("on");
-		await chrome.storage.local.set({ overrides });
-	  });
-	  div.appendChild(t);
+      const span = document.createElement("span");
+      span.textContent = o.selector;
+      span.style.cssText = "cursor:pointer; text-decoration:underline dotted;";
+      span.title = "Click to edit";
 
-	  const rm = document.createElement("button");
-	  rm.textContent = "Remove";
-	  rm.style.cssText = "background:none;border:none;color:#e74c3c;cursor:pointer;font-size:12px;padding:4px 8px;border-radius:4px;white-space:nowrap;";
-	  rm.addEventListener("click", async () => {
-		items.splice(i, 1);
-		if (!items.length) delete overrides[origin];
-		await chrome.storage.local.set({ overrides });
-		renderOverrides();
-	  });
-	  div.appendChild(rm);
+      span.addEventListener("click", () => {
+        const input = document.createElement("input");
+        input.type = "text";
+        input.value = o.selector;
+        input.style.cssText = "flex:1; padding:4px 6px; border:1px solid var(--track-on); border-radius:4px; background:var(--bg); color:var(--fg);";
+        span.replaceWith(input);
+        input.focus();
+        input.select();
 
-	  overrideList.appendChild(div);
-	}
+        const save = async () => {
+          const val = input.value.trim();
+          if (val && val !== o.selector) {
+            o.selector = val;
+            await chrome.storage.local.set({ overrides });
+          }
+          renderOverrides();
+        };
+        input.addEventListener("blur", save, { once: true });
+        input.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") input.blur();
+          if (e.key === "Escape") renderOverrides();
+        });
+      });
+
+      div.appendChild(span);
+
+      const t = document.createElement("div");
+      t.className = "toggle" + (o.enabled ? " on" : "");
+      t.addEventListener("click", async () => {
+        o.enabled = !o.enabled;
+        t.classList.toggle("on");
+        await chrome.storage.local.set({ overrides });
+      });
+      div.appendChild(t);
+
+      const rm = document.createElement("button");
+      rm.textContent = "Remove";
+      rm.style.cssText = "background:none;border:none;color:var(--danger);cursor:pointer;font-size:12px;padding:4px 8px;border-radius:4px;white-space:nowrap;";
+      rm.addEventListener("click", async () => {
+        items.splice(i, 1);
+        if (!items.length) delete overrides[origin];
+        await chrome.storage.local.set({ overrides });
+        renderOverrides();
+      });
+      div.appendChild(rm);
+
+      overrideList.appendChild(div);
+    }
   }
 }
 
@@ -89,3 +115,19 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 renderSites();
 renderOverrides();
+
+document.getElementById("ovAdd").addEventListener("click", async () => {
+  const origin = document.getElementById("ovOrigin").value.trim();
+  const selector = document.getElementById("ovSelector").value.trim();
+  if (!origin || !selector) return;
+
+  const { overrides = {} } = await chrome.storage.local.get("overrides");
+  if (Array.isArray(overrides)) return; // guard
+  if (!overrides[origin]) overrides[origin] = [];
+  overrides[origin].push({ selector, enabled: true });
+  await chrome.storage.local.set({ overrides });
+
+  document.getElementById("ovOrigin").value = "";
+  document.getElementById("ovSelector").value = "";
+  // renderOverrides() fires via onChanged listener
+});
