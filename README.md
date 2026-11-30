@@ -18,6 +18,7 @@ Make sure to enable developer mode first.
 - Works on any site, even toggling white mode if you're a maniac.
 - Works partially on video media.
 - Pick elements that need to be inverted.
+- Manually edit and add element.
 
 | Element | CSS counter-invert | JS inline | Fullscreen exempt |
 |---------|:---:|:---:|:---:|
