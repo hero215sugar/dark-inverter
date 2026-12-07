@@ -64,6 +64,41 @@
         })
       : null;
 
+  // Override style
+  let overrideStyleEl = null;
+
+  function ensureOverrideStyle() {
+    if (overrideStyleEl && overrideStyleEl.isConnected) return;
+    overrideStyleEl = document.createElement("style");
+    overrideStyleEl.setAttribute("data-dark-inverter-override-style", "1");
+    overrideStyleEl.textContent = `
+[data-dark-inverter-override="invert"] {
+  filter: invert(1) hue-rotate(180deg) !important;
+}
+[data-dark-inverter-override="invert"] img,
+[data-dark-inverter-override="invert"] svg,
+[data-dark-inverter-override="invert"] canvas {
+  filter: none !important;
+}
+[data-dark-inverter-override="none"] {
+  filter: none !important;
+}
+[data-dark-inverter-override="none"] img,
+[data-dark-inverter-override="none"] svg,
+[data-dark-inverter-override="none"] canvas {
+  filter: none !important;
+}
+`;
+    document.head.appendChild(overrideStyleEl);
+  }
+
+  function removeOverrideStyle() {
+    if (overrideStyleEl) {
+      overrideStyleEl.remove();
+      overrideStyleEl = null;
+    }
+  }
+
   function clearPreloadShield() {
     document.documentElement.removeAttribute("data-dark-inverter-preload");
   }
@@ -267,12 +302,13 @@
     if (currentMode === "off" || !Array.isArray(currentOverrides) || currentOverrides.length === 0) {
       return;
     }
+    ensureOverrideStyle();
     for (const o of currentOverrides) {
       if (!o || !o.enabled || typeof o.selector !== "string") continue;
       try {
         document.querySelectorAll(o.selector).forEach((el) => {
           if (currentMode === "dynamic") {
-            el.setAttribute("data-dark-inverter-override", "none");
+            el.setAttribute("data-dark-inverter-override", "invert");
             return;
           }
           const tag = el.tagName.toUpperCase();
@@ -281,7 +317,7 @@
             tag === "G-EMOJI" ||
             el.hasAttribute("data-dark-inverter-bg") ||
             (typeof el.matches === "function" && el.matches(dom.VIDEO_PLAYER_SELECTOR));
-          el.setAttribute("data-dark-inverter-override", isAutoCounterInverted ? "none" : "invert");
+          el.setAttribute("data-dark-inverter-override", isAutoCounterInverted ? "invert" : "none");
         });
       } catch {
         // Ignore invalid CSS selector
@@ -415,7 +451,6 @@
     const htmlEl = document.documentElement;
     const prevInvert = htmlEl.getAttribute("data-dark-inverter");
     const prevSource = htmlEl.getAttribute("data-dark-inverter-source");
-    // Temporarily suspend our own Invert attributes synchronously to measure true native page styles
     if (prevInvert !== null) htmlEl.removeAttribute("data-dark-inverter");
     if (prevSource !== null) htmlEl.removeAttribute("data-dark-inverter-source");
     let isDarkSource = false;
@@ -447,6 +482,7 @@
     stopAllObservers();
     dom.restoreAllManagedTextNodes(managedTextNodes);
     clearOverrides();
+    removeOverrideStyle();
     document.querySelectorAll("[data-dark-inverter-bg]").forEach((el) => {
       el.removeAttribute("data-dark-inverter-bg");
     });
@@ -470,6 +506,7 @@
       document.removeEventListener("focusin", onDynamicFocusIn, true);
     }
     clearOverrides();
+    removeOverrideStyle();
     if (dynamicEngine) dynamicEngine.disable();
   }
 
@@ -550,7 +587,6 @@
 
   async function enableDynamicMode() {
     if (!dynamicEngine) {
-      // Fallback to Invert if dynamic engine scripts aren't present
       enableInvertMode();
       return;
     }
@@ -621,7 +657,6 @@
       return;
     }
 
-    // Same mode active — refresh overrides / autoContrast
     if (currentMode === "dynamic" && dynamicEngine) {
       applyOverrides();
       await dynamicEngine.refresh({ autoContrast: autoContrastEnabled });

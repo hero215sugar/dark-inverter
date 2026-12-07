@@ -1,4 +1,4 @@
-// options.js — XSS-safe settings page supporting Dynamic/Invert modes, Auto-Contrast toggle, subdomain/path/query/hash URL patterns, tags, inline editing, and element overrides.
+// options.js — XSS-safe settings page supporting Dynamic/Invert modes, Auto-Contrast toggle, subdomain/path/query/hash URL patterns, tags, exclude paths, inline editing, and element overrides.
 (function () {
   "use strict";
 
@@ -8,6 +8,7 @@
   const newPatternInput = document.getElementById("newPattern");
   const newTagsInput = document.getElementById("newTags");
   const newModeSelect = document.getElementById("newMode");
+  const newExcludesInput = document.getElementById("newExcludes");
   const addErrorEl = document.getElementById("addError");
   const tagFilterEl = document.getElementById("tagFilter");
   const siteListEl = document.getElementById("siteList");
@@ -18,7 +19,7 @@
   const ovErrorEl = document.getElementById("ovError");
   const overrideListEl = document.getElementById("overrideList");
 
-  let activeTagFilter = null; // null = All
+  let activeTagFilter = null;
   let editingPattern = null;
   let clearAllArmed = false;
   let sitesRenderSeq = 0;
@@ -54,6 +55,13 @@
 
   function formatModeLabel(mode) {
     return mode === "invert" ? "Invert" : "Dynamic";
+  }
+
+  function parseExcludes(raw) {
+    return raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
   }
 
   function collectAllTags(sites) {
@@ -149,6 +157,21 @@
     row.appendChild(modeWrap);
     form.appendChild(row);
 
+    // Excludes row
+    const excludesRow = document.createElement("div");
+    excludesRow.className = "form-row";
+    excludesRow.style.marginTop = "8px";
+    const excludesWrap = document.createElement("div");
+    excludesWrap.className = "input-excludes";
+    const excludesInput = document.createElement("input");
+    excludesInput.type = "text";
+    excludesInput.value = (site.excludes || []).join(", ");
+    excludesInput.placeholder = "Exclude paths (e.g. /private/*, /admin/*)";
+    excludesInput.setAttribute("aria-label", "Edit exclude paths");
+    excludesWrap.appendChild(excludesInput);
+    excludesRow.appendChild(excludesWrap);
+    form.appendChild(excludesRow);
+
     const errorEl = document.createElement("p");
     errorEl.className = "error-msg";
     errorEl.setAttribute("role", "alert");
@@ -212,6 +235,7 @@
 
       const nextTags = matcher.normalizeTags(tagsInput.value);
       const nextMode = matcher.normalizeMode(modeSelect.value);
+      const nextExcludes = parseExcludes(excludesInput.value);
       const { darkSites = [] } = await chrome.storage.local.get("darkSites");
       const normalized = matcher.normalizeSites(darkSites);
 
@@ -224,7 +248,7 @@
         return;
       }
 
-      const nextEntry = { pattern: parsed.normalized, tags: nextTags, mode: nextMode };
+      const nextEntry = { pattern: parsed.normalized, tags: nextTags, mode: nextMode, excludes: nextExcludes };
       const idx = normalized.findIndex((s) => s.pattern === site.pattern);
       const updated =
         idx >= 0
@@ -273,6 +297,18 @@
       chip.textContent = tag;
       metaList.appendChild(chip);
     }
+
+    // Exclude chips
+    if (site.excludes && site.excludes.length) {
+      for (const ex of site.excludes) {
+        const chip = document.createElement("span");
+        chip.className = "exclude-chip";
+        chip.textContent = ex;
+        chip.title = "Excluded path";
+        metaList.appendChild(chip);
+      }
+    }
+
     main.appendChild(metaList);
 
     const actions = document.createElement("div");
@@ -496,6 +532,7 @@
 
     const tags = matcher.normalizeTags(newTagsInput.value);
     const mode = matcher.normalizeMode(newModeSelect.value);
+    const excludes = parseExcludes(newExcludesInput.value);
     const { darkSites = [] } = await chrome.storage.local.get("darkSites");
     const normalized = matcher.normalizeSites(darkSites);
 
@@ -508,12 +545,13 @@
     showError(addErrorEl, "");
     newPatternInput.value = "";
     newTagsInput.value = "";
+    newExcludesInput.value = "";
     editingPattern = null;
     if (activeTagFilter && !tags.some((t) => t.toLowerCase() === activeTagFilter)) {
       activeTagFilter = null;
     }
     await chrome.storage.local.set({
-      darkSites: [...normalized, { pattern: parsed.normalized, tags, mode }],
+      darkSites: [...normalized, { pattern: parsed.normalized, tags, mode, excludes }],
     });
   });
 

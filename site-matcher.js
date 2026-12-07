@@ -11,6 +11,8 @@
   const MAX_PATTERN_LENGTH = 512;
   const MAX_TAG_LENGTH = 32;
   const MAX_TAGS_PER_SITE = 12;
+  const MAX_EXCLUDES_PER_SITE = 20;
+  const MAX_EXCLUDE_LENGTH = 256;
   const ALLOWED_SCHEMES = new Set(["http:", "https:", "*:"]);
   const ALL_DIGITS_HOST_RE = /^\d+(?:\.\d+)*$/;
   const HOST_LABEL_RE = /^[a-z0-9*](?:[a-z0-9*-]*[a-z0-9*])?$/;
@@ -41,10 +43,6 @@
     });
   }
 
-  /**
-   * Iterative O(n*m) worst-case, O(n) typical glob matcher supporting '*' wildcard.
-   * Zero regex backtracking (immune to ReDoS).
-   */
   function globMatch(pattern, text) {
     let pi = 0;
     let ti = 0;
@@ -195,7 +193,6 @@
         return { ok: false, error: "Enter a valid IPv4 address or domain name." };
       }
     } else if (host.includes("*")) {
-      // Require at least 2 concrete labels AFTER the rightmost wildcard (blocks *.com, sub.*.com, a.b-*.com)
       let lastWildcardIdx = -1;
       for (let i = 0; i < labels.length; i++) {
         if (labels[i].includes("*")) lastWildcardIdx = i;
@@ -207,7 +204,6 @@
       return { ok: false, error: "Enter a full domain (e.g. example.com) or localhost." };
     }
 
-    // Verify URL parseability with concrete placeholder substituted for wildcards
     try {
       const testHost = host.replace(/\*/g, "x");
       const testPath = path.replace(/\*/g, "x");
@@ -261,10 +257,29 @@
     return mode === "invert" ? "invert" : "dynamic";
   }
 
+  function normalizeExcludes(rawExcludes) {
+    const items = Array.isArray(rawExcludes) ? rawExcludes : [];
+    const out = [];
+    const seen = new Set();
+    for (const item of items) {
+      if (typeof item !== "string") continue;
+      const cleaned = item.trim().slice(0, MAX_EXCLUDE_LENGTH);
+      if (!cleaned) continue;
+      const collapsed = collapseStars(cleaned);
+      if (INVALID_PATH_CHARS_RE.test(collapsed)) continue;
+      const key = collapsed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(collapsed);
+      if (out.length >= MAX_EXCLUDES_PER_SITE) break;
+    }
+    return out;
+  }
+
   function normalizeSiteEntry(entry) {
     if (typeof entry === "string") {
       const normalized = normalizePatternString(entry);
-      return normalized ? { pattern: normalized, tags: [], mode: "dynamic" } : null;
+      return normalized ? { pattern: normalized, tags: [], mode: "dynamic", excludes: [] } : null;
     }
     if (entry && typeof entry === "object" && typeof entry.pattern === "string") {
       const normalized = normalizePatternString(entry.pattern);
@@ -273,6 +288,7 @@
         pattern: normalized,
         tags: normalizeTags(entry.tags),
         mode: normalizeMode(entry.mode),
+        excludes: normalizeExcludes(entry.excludes),
       };
     }
     return null;
@@ -288,6 +304,7 @@
       if (existing) {
         existing.tags = normalizeTags([...existing.tags, ...normalized.tags]);
         if (normalized.mode === "invert") existing.mode = "invert";
+        existing.excludes = normalizeExcludes([...existing.excludes, ...normalized.excludes]);
       } else {
         byPattern.set(normalized.pattern, normalized);
       }
@@ -299,13 +316,11 @@
     if (patternHost === targetHost) return true;
     if (!patternHost.includes("*")) return false;
 
-    // Leading "*.example.com" matches apex "example.com" and any subdomain "a.b.example.com"
     if (patternHost.startsWith("*.") && !patternHost.slice(2).includes("*")) {
       const base = patternHost.slice(2);
       return targetHost === base || targetHost.endsWith("." + base);
     }
 
-    // Iterative O(n*m) label-aware wildcard matching: bare '*' label matches 0+ labels, partial label like 'dev-*' matches single label only
     const pLabels = patternHost.split(".");
     const tLabels = targetHost.split(".");
     let pi = 0;
@@ -407,7 +422,30 @@
     return targetHash === prefix || targetHash.startsWith(prefix + "/");
   }
 
-  function matchesSitePattern(patternInput, targetUrlStr) {
+  /**
+   * Returns true if the target URL matches any exclude pattern.
+   * Supports path (/...), query (?...), hash (#...), and host (domain) excludes.
+   */
+  function isUrlExcluded(excludes, url) {
+    if (!excludes || !excludes.length) return false;
+    for (const ex of excludes) {
+      if (ex.startsWith("?")) {
+        if (matchQuery(ex, url)) return true;
+      } else if (ex.startsWith("#")) {
+        if (matchHash(ex, url.hash)) return true;
+      } else if (!ex.startsWith("/")) {
+        // Host/subdomain exclude
+        const hostPat = ex.toLowerCase();
+        if (matchHost(hostPat, url.hostname.toLowerCase())) return true;
+      } else {
+        // Path exclude
+        if (matchPath(ex, url.pathname)) return true;
+      }
+    }
+    return false;
+  }
+
+  function matchesSitePattern(patternInput, targetUrlStr, excludes) {
     if (typeof targetUrlStr !== "string") return false;
     let url;
     try {
@@ -435,12 +473,19 @@
     if (!matchQuery(parsed.query, url)) return false;
     if (!matchHash(parsed.hash, url.hash)) return false;
 
+    if (excludes && isUrlExcluded(excludes, url)) return false;
+
     return true;
+  }
+
+  function matchesSiteEntry(site, targetUrlStr) {
+    if (!site || typeof site.pattern !== "string") return false;
+    return matchesSitePattern(site.pattern, targetUrlStr, site.excludes);
   }
 
   function findMatchingSites(rawSites, targetUrlStr) {
     const sites = normalizeSites(rawSites);
-    return sites.filter((site) => matchesSitePattern(site.pattern, targetUrlStr));
+    return sites.filter((site) => matchesSiteEntry(site, targetUrlStr));
   }
 
   function isUrlMatched(rawSites, targetUrlStr) {
@@ -450,7 +495,6 @@
   function resolveSiteMode(rawSites, targetUrlStr) {
     const matched = findMatchingSites(rawSites, targetUrlStr);
     if (!matched.length) return null;
-    // Prefer the most specific pattern (longest non-wildcard string)
     let best = matched[0];
     for (let i = 1; i < matched.length; i++) {
       const curScore = matched[i].pattern.replace(/\*/g, "").length;
@@ -469,7 +513,7 @@
       return normalized.filter((s) => !matchedPatterns.has(s.pattern));
     }
     const origin = new URL(targetUrlStr).origin;
-    return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode) }];
+    return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode), excludes: [] }];
   }
 
   function setSiteModeForUrl(rawSites, targetUrlStr, mode) {
@@ -484,7 +528,7 @@
       );
     }
     const origin = new URL(targetUrlStr).origin;
-    return [...normalized, { pattern: origin, tags: [], mode: nextMode }];
+    return [...normalized, { pattern: origin, tags: [], mode: nextMode, excludes: [] }];
   }
 
   function toChromeMatchHost(host) {
@@ -573,9 +617,11 @@
     normalizePatternString,
     normalizeTags,
     normalizeMode,
+    normalizeExcludes,
     normalizeSiteEntry,
     normalizeSites,
     matchesSitePattern,
+    matchesSiteEntry,
     findMatchingSites,
     isUrlMatched,
     resolveSiteMode,

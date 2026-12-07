@@ -37,7 +37,7 @@
   }
   * { box-sizing: border-box; }
   body {
-    max-width: 640px;
+    max-width: 1100px;
     margin: 24px auto;
     padding: 0 16px 40px;
     background: var(--bg);
@@ -49,6 +49,19 @@
   h1 { font-size: 20px; margin: 0 0 20px; }
   h2 { font-size: 15px; margin: 24px 0 12px; }
   h3 { font-size: 13px; margin: 14px 0 6px; color: var(--muted); font-weight: 600; }
+
+  .columns {
+    display: flex;
+    gap: 24px;
+    align-items: flex-start;
+  }
+  .columns > * {
+    flex: 1;
+    min-width: 0;
+  }
+  @media (max-width: 720px) {
+    .columns { flex-direction: column; }
+  }
 
   .pref-card {
     display: flex;
@@ -77,6 +90,7 @@
   .input-pattern { flex: 2 1 220px; }
   .input-tags { flex: 1 1 130px; }
   .input-mode { flex: 0 0 105px; }
+  .input-excludes { flex: 1 1 100%; }
   input[type="text"], select {
     width: 100%;
     padding: 7px 10px;
@@ -99,6 +113,20 @@
   .hint code {
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
     font-size: 11.5px;
+    background: var(--input-bg);
+    padding: 1px 4px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+  }
+  .hint-excludes {
+    margin: 6px 0 0;
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+  .hint-excludes code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
     background: var(--input-bg);
     padding: 1px 4px;
     border-radius: 3px;
@@ -177,6 +205,14 @@
     border-radius: 999px;
     background: var(--primary-soft);
     color: var(--fg);
+  }
+  .exclude-chip {
+    display: inline-block;
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--danger-soft);
+    color: var(--danger);
   }
   .actions {
     display: flex;
@@ -312,67 +348,91 @@
     ></button>
   </div>
 
-  <h2>Saved Sites</h2>
-  <form id="addSiteForm" class="add-form" novalidate>
-    <div class="form-row">
-      <div class="input-pattern">
-        <input
-          id="newPattern"
-          type="text"
-          placeholder="e.g. https://*.example.com or example.com/tag/*"
-          aria-label="Domain or URL pattern"
-        >
-      </div>
-      <div class="input-tags">
-        <input
-          id="newTags"
-          type="text"
-          placeholder="Tags (comma-separated)"
-          aria-label="Tags (optional, comma-separated)"
-        >
-      </div>
-      <div class="input-mode">
-        <select id="newMode" aria-label="Theme mode">
-          <option value="dynamic">Dynamic</option>
-          <option value="invert">Invert</option>
-        </select>
-      </div>
-      <button type="submit" class="btn-primary">Add</button>
-    </div>
-    <p class="hint">
-      Supports subdomains (<code>*.example.com</code>), paths (<code>/tag/*</code>), query (<code>?tag=x</code>), and <code>#hash</code>.
-    </p>
-    <p id="addError" class="error-msg" role="alert" hidden></p>
-  </form>
+  <div class="columns">
+    <section>
+      <h2>Saved Sites</h2>
+      <form id="addSiteForm" class="add-form" novalidate>
+        <div class="form-row">
+          <div class="input-pattern">
+            <input
+              id="newPattern"
+              type="text"
+              placeholder="e.g. https://*.example.com or example.com/tag/*"
+              aria-label="Domain or URL pattern"
+            >
+          </div>
+          <div class="input-tags">
+            <input
+              id="newTags"
+              type="text"
+              placeholder="Tags (comma-separated)"
+              aria-label="Tags (optional, comma-separated)"
+            >
+          </div>
+          <div class="input-mode">
+            <select id="newMode" aria-label="Theme mode">
+              <option value="dynamic">Dynamic</option>
+              <option value="invert">Invert</option>
+            </select>
+          </div>
+          <button type="submit" class="btn-primary">Add</button>
+        </div>
+        <div class="form-row" style="margin-top: 8px;">
+          <div class="input-excludes">
+            <input
+              id="newExcludes"
+              type="text"
+              placeholder="Exclude (comma-separated)"
+              aria-label="Exclude paths, subdomains, query params, or hashes"
+            >
+          </div>
+        </div>
+        <p class="hint">
+          Supports subdomains (<code>*.example.com</code>), paths (<code>/tag/*</code>), query (<code>?tag=x</code>), and <code>#hash</code>.
+        </p>
+        <p class="hint-excludes">
+          <strong>Exclude</strong> — skip this site when the URL matches any of:<br>
+          <code>/path/*</code> path &nbsp;·&nbsp;
+          <code>sub.domain.com</code> subdomain &nbsp;·&nbsp;
+          <code>?param=val</code> query &nbsp;·&nbsp;
+          <code>#fragment</code> hash<br>
+          e.g. <code>/private/*, admin.example.com, ?page=2, #checkout</code>
+        </p>
+        <p id="addError" class="error-msg" role="alert" hidden></p>
+      </form>
 
-  <div id="tagFilter" class="tag-filter" role="group" aria-label="Filter saved sites by tag" hidden></div>
-  <div id="siteList"></div>
-  <button id="clearAll" class="clear-all" type="button" hidden>Clear All Sites</button>
+      <div id="tagFilter" class="tag-filter" role="group" aria-label="Filter saved sites by tag" hidden></div>
+      <div id="siteList"></div>
+      <button id="clearAll" class="clear-all" type="button" hidden>Clear All Sites</button>
+    </section>
 
-  <h2>Element Overrides</h2>
-  <form id="addOverrideForm" class="add-form" novalidate>
-    <div class="form-row">
-      <div class="input-tags">
-        <input
-          id="ovOrigin"
-          type="text"
-          placeholder="Site origin or pattern (e.g. https://example.com)"
-          aria-label="Override site origin or pattern"
-        >
-      </div>
-      <div class="input-pattern">
-        <input
-          id="ovSelector"
-          type="text"
-          placeholder="CSS selector (e.g. .banner, #hero)"
-          aria-label="Override CSS selector"
-        >
-      </div>
-      <button type="submit" class="btn-primary">Add</button>
-    </div>
-    <p id="ovError" class="error-msg" role="alert" hidden></p>
-  </form>
-  <div id="overrideList"></div>
+    <section>
+      <h2>Element Overrides</h2>
+      <form id="addOverrideForm" class="add-form" novalidate>
+        <div class="form-row">
+          <div class="input-tags">
+            <input
+              id="ovOrigin"
+              type="text"
+              placeholder="Site origin or pattern (e.g. https://example.com)"
+              aria-label="Override site origin or pattern"
+            >
+          </div>
+          <div class="input-pattern">
+            <input
+              id="ovSelector"
+              type="text"
+              placeholder="CSS selector (e.g. .banner, #hero)"
+              aria-label="Override CSS selector"
+            >
+          </div>
+          <button type="submit" class="btn-primary">Add</button>
+        </div>
+        <p id="ovError" class="error-msg" role="alert" hidden></p>
+      </form>
+      <div id="overrideList"></div>
+    </section>
+  </div>
 
   <script src="site-matcher.js"></script>
   <script src="options.js"></script>
