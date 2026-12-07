@@ -43,10 +43,6 @@
     });
   }
 
-  /**
-   * Iterative O(n*m) worst-case, O(n) typical glob matcher supporting '*' wildcard.
-   * Zero regex backtracking (immune to ReDoS).
-   */
   function globMatch(pattern, text) {
     let pi = 0;
     let ti = 0;
@@ -268,7 +264,7 @@
     for (const item of items) {
       if (typeof item !== "string") continue;
       const cleaned = item.trim().slice(0, MAX_EXCLUDE_LENGTH);
-      if (!cleaned || !cleaned.startsWith("/")) continue;
+      if (!cleaned) continue;
       const collapsed = collapseStars(cleaned);
       if (INVALID_PATH_CHARS_RE.test(collapsed)) continue;
       const key = collapsed.toLowerCase();
@@ -364,18 +360,6 @@
     return targetPath === prefix || targetPath.startsWith(prefix + "/");
   }
 
-  /**
-   * Returns true if the target path is excluded by any exclude pattern.
-   * Exclude patterns use the same glob/prefix semantics as matchPath.
-   */
-  function isPathExcluded(excludes, targetPath) {
-    if (!excludes || !excludes.length) return false;
-    for (const ex of excludes) {
-      if (matchPath(ex, targetPath)) return true;
-    }
-    return false;
-  }
-
   function safeDecodeQueryComponent(str) {
     const plusDecoded = str.replace(/\+/g, " ");
     try {
@@ -439,9 +423,28 @@
   }
 
   /**
-   * Matches a parsed site pattern (or raw string) against a target URL.
-   * If the site has excludes and the target path matches one, returns false.
+   * Returns true if the target URL matches any exclude pattern.
+   * Supports path (/...), query (?...), hash (#...), and host (domain) excludes.
    */
+  function isUrlExcluded(excludes, url) {
+    if (!excludes || !excludes.length) return false;
+    for (const ex of excludes) {
+      if (ex.startsWith("?")) {
+        if (matchQuery(ex, url)) return true;
+      } else if (ex.startsWith("#")) {
+        if (matchHash(ex, url.hash)) return true;
+      } else if (!ex.startsWith("/")) {
+        // Host/subdomain exclude
+        const hostPat = ex.toLowerCase();
+        if (matchHost(hostPat, url.hostname.toLowerCase())) return true;
+      } else {
+        // Path exclude
+        if (matchPath(ex, url.pathname)) return true;
+      }
+    }
+    return false;
+  }
+
   function matchesSitePattern(patternInput, targetUrlStr, excludes) {
     if (typeof targetUrlStr !== "string") return false;
     let url;
@@ -470,15 +473,11 @@
     if (!matchQuery(parsed.query, url)) return false;
     if (!matchHash(parsed.hash, url.hash)) return false;
 
-    // Check excludes
-    if (excludes && isPathExcluded(excludes, url.pathname)) return false;
+    if (excludes && isUrlExcluded(excludes, url)) return false;
 
     return true;
   }
 
-  /**
-   * Matches a site entry (object with pattern + excludes) against a target URL.
-   */
   function matchesSiteEntry(site, targetUrlStr) {
     if (!site || typeof site.pattern !== "string") return false;
     return matchesSitePattern(site.pattern, targetUrlStr, site.excludes);

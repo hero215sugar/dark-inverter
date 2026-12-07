@@ -118,6 +118,20 @@
     border-radius: 3px;
     border: 1px solid var(--border);
   }
+  .hint-excludes {
+    margin: 6px 0 0;
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+  .hint-excludes code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+    background: var(--input-bg);
+    padding: 1px 4px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+  }
   .error-msg {
     margin: 8px 0 0;
     font-size: 12px;
@@ -368,14 +382,21 @@
             <input
               id="newExcludes"
               type="text"
-              placeholder="Exclude paths (comma-separated, e.g. /private/*, /admin/*)"
-              aria-label="Exclude paths (optional, comma-separated)"
+              placeholder="Exclude (comma-separated)"
+              aria-label="Exclude paths, subdomains, query params, or hashes"
             >
           </div>
         </div>
         <p class="hint">
           Supports subdomains (<code>*.example.com</code>), paths (<code>/tag/*</code>), query (<code>?tag=x</code>), and <code>#hash</code>.
-          Excludes take priority — if the URL matches an exclude path, the site rule is skipped.
+        </p>
+        <p class="hint-excludes">
+          <strong>Exclude</strong> — skip this site when the URL matches any of:<br>
+          <code>/path/*</code> path &nbsp;·&nbsp;
+          <code>sub.domain.com</code> subdomain &nbsp;·&nbsp;
+          <code>?param=val</code> query &nbsp;·&nbsp;
+          <code>#fragment</code> hash<br>
+          e.g. <code>/private/*, admin.example.com, ?page=2, #checkout</code>
         </p>
         <p id="addError" class="error-msg" role="alert" hidden></p>
       </form>
