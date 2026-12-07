@@ -1,146 +1,417 @@
-// background.js
+// background.js — MV3 service worker managing dynamic document_start registrations, CORS CSS fetching, tab syncing, badge state, and element picker messages.
+importScripts("site-matcher.js");
 
-const COUNTER_INVERTED = new Set(['IMG', 'CANVAS', 'SVG', 'EMBED', 'OBJECT', 'VIDEO', 'IFRAME']);
+const matcher = globalThis.DarkInverterMatcher;
 
-async function updateBadge() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.url || !/^https?:/.test(tab.url)) return;
-  const { darkSites = [] } = await chrome.storage.local.get("darkSites");
-  const active = darkSites.includes(new URL(tab.url).origin);
-  await chrome.action.setBadgeText({ text: active ? "ON" : "" });
-  await chrome.action.setBadgeBackgroundColor({ color: "#4a90d9" });
-}
+const PRELOAD_SCRIPT_ID = "dark-inverter-preload";
+const CONDITIONAL_SCRIPT_ID = "dark-inverter-conditional";
+const BADGE_COLOR = "#4a90d9";
+const CONTENT_JS_FILES = [
+  "site-matcher.js",
+  "color-engine.js",
+  "dom-processor.js",
+  "dynamic-engine.js",
+  "content.js",
+];
 
-async function loadCSS() {
-  const res = await fetch(chrome.runtime.getURL("dark-mode.css"));
-  return res.text();
-}
+const MAX_CSS_CACHE_ENTRIES = 40;
+const MAX_CSS_BYTES = 1_500_000;
+const CSS_FETCH_TIMEOUT_MS = 5000;
 
-async function applyFilter(tabId) {
+const cssCache = new Map();
+let registrationQueue = Promise.resolve();
+
+async function unregisterExistingIds(ids) {
+  let existingIds = ids;
+  if (typeof chrome.scripting.getRegisteredContentScripts === "function") {
+    try {
+      const existing = await chrome.scripting.getRegisteredContentScripts({ ids });
+      existingIds = existing.map((s) => s.id);
+    } catch {
+      existingIds = ids;
+    }
+  }
+  if (!existingIds.length) return;
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab?.url || !/^https?:/.test(tab.url)) return;
-    const { darkSites = [], overrides = {} } = await chrome.storage.local.get(["darkSites", "overrides"]);
-    const shouldHave = darkSites.includes(new URL(tab.url).origin);
-    const css = await loadCSS();
-    const siteOverrides = (typeof overrides === "object" && !Array.isArray(overrides))
-      ? (overrides[new URL(tab.url).origin] || [])
-      : [];
-
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (apply, cssText, overrides) => {
-        const COUNTER_INVERTED = new Set(['IMG', 'CANVAS', 'SVG', 'EMBED', 'OBJECT', 'VIDEO', 'IFRAME']);
-
-        const el = document.getElementById("dark-inverter-style");
-        if (apply) {
-          if (!el) {
-            const s = document.createElement("style");
-            s.id = "dark-inverter-style";
-            s.textContent = cssText;
-            document.head.appendChild(s);
-          }
-          document.querySelectorAll('img, canvas, svg, embed, object').forEach(e => {
-            e.style.setProperty('filter', 'invert(100%) hue-rotate(180deg)', 'important');
-          });
-          document.querySelectorAll('video').forEach(e => {
-            e.style.removeProperty('filter');
-            e.style.removeProperty('background');
-          });
-		  // Counter-invert elements with CSS background images
-		  document.querySelectorAll('*').forEach(e => {
-			const bg = getComputedStyle(e).backgroundImage;
-			if (bg && bg !== 'none') {
-			  e.style.setProperty('filter', 'invert(100%) hue-rotate(180deg)', 'important');
-			}
-		  });
-          if (overrides) {
-            for (const o of overrides) {
-              if (!o.enabled) continue;
-              try {
-                document.querySelectorAll(o.selector).forEach(e => {
-                  const tag = e.tagName.toUpperCase();
-                  if (COUNTER_INVERTED.has(tag)) {
-                    e.style.setProperty('filter', 'none', 'important');
-                  } else {
-                    e.style.setProperty('filter', 'invert(100%) hue-rotate(180deg)', 'important');
-                  }
-                });
-              } catch (e) {}
-            }
-          }
-        } else {
-          if (el) el.remove();
-          document.querySelectorAll('img, canvas, svg, video, embed, object').forEach(e => {
-            e.style.removeProperty('filter');
-            e.style.removeProperty('background');
-          });
-		  document.querySelectorAll('*').forEach(e => {
-			if (e.style.filter === 'invert(100%) hue-rotate(180deg)') {
-			  e.style.removeProperty('filter');
-			}
-		  });
-          if (overrides) {
-            for (const o of overrides) {
-              if (!o.enabled) continue;
-              try {
-                document.querySelectorAll(o.selector).forEach(e => {
-                  e.style.removeProperty('filter');
-                });
-              } catch (e) {}
-            }
-          }
-        }
-      },
-      args: [shouldHave, css, siteOverrides]
-    });
-  } catch (e) {
-    // Tab closed or chrome:// page — safe to ignore
+    await chrome.scripting.unregisterContentScripts({ ids: existingIds });
+  } catch {
+    for (const id of existingIds) {
+      try {
+        await chrome.scripting.unregisterContentScripts({ ids: [id] });
+      } catch {
+        // Already unregistered
+      }
+    }
   }
 }
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
-  if (changeInfo.status === "complete") {
-    await applyFilter(tabId);
-    updateBadge();
+async function registerScriptResilient(scriptSpec) {
+  try {
+    await chrome.scripting.registerContentScripts([scriptSpec]);
+    return;
+  } catch (batchErr) {
+    const validMatches = [];
+    for (const pattern of scriptSpec.matches) {
+      const probeId = `${scriptSpec.id}-probe`;
+      try {
+        await chrome.scripting.registerContentScripts([
+          { ...scriptSpec, id: probeId, matches: [pattern] },
+        ]);
+        await chrome.scripting.unregisterContentScripts({ ids: [probeId] });
+        validMatches.push(pattern);
+      } catch {
+        console.warn("[Dark Inverter] Skipping un-registrable match pattern:", pattern);
+      }
+    }
+    if (validMatches.length > 0) {
+      await chrome.scripting.registerContentScripts([
+        { ...scriptSpec, matches: validMatches },
+      ]);
+    } else {
+      console.warn("[Dark Inverter] Failed to register content script:", batchErr);
+    }
+  }
+}
+
+async function syncContentScriptsNow() {
+  try {
+    const { darkSites = [] } = await chrome.storage.local.get("darkSites");
+    const { preloadMatches, conditionalMatches } = matcher.buildRegistrationPlan(darkSites);
+
+    await unregisterExistingIds([PRELOAD_SCRIPT_ID, CONDITIONAL_SCRIPT_ID]);
+
+    const toRegister = [];
+    if (preloadMatches.length > 0) {
+      toRegister.push({
+        id: PRELOAD_SCRIPT_ID,
+        matches: preloadMatches,
+        css: ["dark-mode.css"],
+        js: ["preload.js", ...CONTENT_JS_FILES],
+        runAt: "document_start",
+        allFrames: false,
+        persistAcrossSessions: true,
+      });
+    }
+    if (conditionalMatches.length > 0) {
+      toRegister.push({
+        id: CONDITIONAL_SCRIPT_ID,
+        matches: conditionalMatches,
+        css: ["dark-mode.css"],
+        js: CONTENT_JS_FILES,
+        runAt: "document_start",
+        allFrames: false,
+        persistAcrossSessions: true,
+      });
+    }
+
+    if (toRegister.length > 0) {
+      try {
+        await chrome.scripting.registerContentScripts(toRegister);
+      } catch {
+        for (const spec of toRegister) {
+          await registerScriptResilient(spec);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[Dark Inverter] Failed to sync dynamic content scripts:", err);
+  }
+}
+
+function queueSyncContentScripts() {
+  registrationQueue = registrationQueue.then(syncContentScriptsNow, syncContentScriptsNow);
+  return registrationQueue;
+}
+
+function isPrivateOrLoopbackHost(hostname) {
+  if (!hostname) return true;
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0" || h === "::1" || h === "::") {
+    return true;
+  }
+  // IPv6 link-local (fe80::/10) or unique-local (fc00::/7) or IPv4-mapped (::ffff:)
+  if (h.includes(":")) {
+    if (/^(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}|::ffff:)/i.test(h)) return true;
+    return false;
+  }
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+function isFetchTargetAllowed(targetUrl, tabUrl) {
+  let targetParsed, tabParsed;
+  try {
+    targetParsed = new URL(targetUrl);
+    tabParsed = new URL(tabUrl);
+  } catch {
+    return false;
+  }
+  if (targetParsed.protocol !== "http:" && targetParsed.protocol !== "https:") return false;
+  // Block public pages from probing loopback/private/link-local addresses (prevents SSRF / PNA bypass)
+  if (isPrivateOrLoopbackHost(targetParsed.hostname) && !isPrivateOrLoopbackHost(tabParsed.hostname)) {
+    return false;
+  }
+  return true;
+}
+
+async function readBoundedText(res, maxBytes, controller) {
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const decoder = typeof TextDecoder === "function" ? new TextDecoder("utf-8") : null;
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { reader.cancel(); } catch {}
+        if (controller) controller.abort();
+        return null;
+      }
+      chunks.push(decoder ? decoder.decode(value, { stream: true }) : String(value));
+    }
+    if (decoder) chunks.push(decoder.decode());
+    return chunks.join("");
+  }
+  const text = await res.text();
+  return text.length > maxBytes ? null : text;
+}
+
+async function fetchExternalStylesheet(url, tabUrl) {
+  if (!isFetchTargetAllowed(url, tabUrl)) {
+    return { ok: false, error: "Blocked stylesheet URL." };
+  }
+  if (cssCache.has(url)) {
+    const cached = cssCache.get(url);
+    cssCache.delete(url);
+    cssCache.set(url, cached);
+    return { ok: true, css: cached };
+  }
+
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), CSS_FETCH_TIMEOUT_MS) : null;
+  try {
+    const res = await fetch(url, {
+      credentials: "omit",
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+
+    // Verify post-redirect URL did not redirect onto loopback/private network
+    if (res.url && !isFetchTargetAllowed(res.url, tabUrl)) {
+      return { ok: false, error: "Blocked redirected stylesheet URL." };
+    }
+
+    // Require text/css MIME type so HTML/JSON endpoints cannot be reflected into page DOM
+    const contentType = res.headers && typeof res.headers.get === "function"
+      ? (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase()
+      : "";
+    if (contentType !== "text/css") {
+      return { ok: false, error: "Response is not text/css." };
+    }
+
+    const contentLength = res.headers && typeof res.headers.get === "function"
+      ? Number(res.headers.get("content-length") || "0")
+      : 0;
+    if (Number.isFinite(contentLength) && contentLength > MAX_CSS_BYTES) {
+      return { ok: false, error: "Stylesheet exceeds size limit." };
+    }
+
+    const text = await readBoundedText(res, MAX_CSS_BYTES, controller);
+    if (text === null) {
+      return { ok: false, error: "Stylesheet exceeds size limit." };
+    }
+    if (cssCache.size >= MAX_CSS_CACHE_ENTRIES) {
+      const oldestKey = cssCache.keys().next().value;
+      cssCache.delete(oldestKey);
+    }
+    cssCache.set(url, text);
+    return { ok: true, css: text };
+  } catch (err) {
+    return { ok: false, error: err?.message || "Fetch failed." };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function updateBadgeForTab(tab, cachedSites) {
+  if (!tab?.id) return;
+  try {
+    if (!matcher.isHttpUrl(tab.url)) {
+      await chrome.action.setBadgeText({ tabId: tab.id, text: "" });
+      return;
+    }
+    const sites =
+      cachedSites !== undefined
+        ? cachedSites
+        : (await chrome.storage.local.get("darkSites")).darkSites || [];
+    const active = matcher.isUrlMatched(sites, tab.url);
+    await chrome.action.setBadgeText({ tabId: tab.id, text: active ? "ON" : "" });
+    if (active) {
+      await chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: BADGE_COLOR });
+    }
+  } catch {
+    // Tab closed
+  }
+}
+
+async function syncTab(tab, cachedSites) {
+  if (!tab?.id || !matcher.isHttpUrl(tab.url)) return;
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: "sync" });
+  } catch {
+    const sites =
+      cachedSites !== undefined
+        ? cachedSites
+        : (await chrome.storage.local.get("darkSites")).darkSites || [];
+    if (!matcher.isUrlMatched(sites, tab.url)) return;
+    try {
+      await chrome.scripting.insertCSS({
+        target: { tabId: tab.id },
+        files: ["dark-mode.css"],
+      });
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: CONTENT_JS_FILES,
+      });
+    } catch {
+      // Restricted page or tab closed
+    }
+  }
+}
+
+async function syncAllTabs() {
+  const { darkSites = [] } = await chrome.storage.local.get("darkSites");
+  const tabs = await chrome.tabs.query({});
+  await Promise.allSettled(
+    tabs.map(async (tab) => {
+      await updateBadgeForTab(tab, darkSites);
+      await syncTab(tab, darkSites);
+    })
+  );
+}
+
+async function toggleDarkForTab(tab) {
+  if (!tab?.url || !matcher.isHttpUrl(tab.url)) return;
+  const { darkSites = [] } = await chrome.storage.local.get("darkSites");
+  const updated = matcher.toggleSiteForUrl(darkSites, tab.url);
+  await chrome.storage.local.set({ darkSites: updated });
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  await queueSyncContentScripts();
+  await syncAllTabs();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  await queueSyncContentScripts();
+  await syncAllTabs();
+});
+
+chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+  if (changeInfo.url && changeInfo.status !== "loading") {
+    await syncTab(tab);
+    await updateBadgeForTab(tab);
+  } else if (changeInfo.status === "loading") {
+    await updateBadgeForTab(tab);
+  } else if (changeInfo.status === "complete") {
+    await updateBadgeForTab(tab);
+    await syncTab(tab);
   }
 });
 
-chrome.tabs.onActivated.addListener(() => updateBadge());
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    await updateBadgeForTab(tab);
+  } catch {
+    // Tab closed
+  }
+});
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== "local") return;
-  if (!changes.darkSites && !changes.overrides) return;
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tab?.id) await applyFilter(tab.id);
-  updateBadge();
+  if (!changes.darkSites && !changes.overrides && !changes.autoContrast) return;
+  if (changes.darkSites) {
+    await queueSyncContentScripts();
+  }
+  await syncAllTabs();
 });
 
 chrome.commands.onCommand.addListener(async (command) => {
   if (command !== "toggle-dark") return;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.url || !/^https?:/.test(tab.url)) return;
-  const origin = new URL(tab.url).origin;
-  const { darkSites = [] } = await chrome.storage.local.get("darkSites");
-  const isEnabled = darkSites.includes(origin);
-  await chrome.storage.local.set({
-    darkSites: isEnabled ? darkSites.filter(s => s !== origin) : [...darkSites, origin]
-  });
+  await toggleDarkForTab(tab);
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg?.type === "picked") {
-    const origin = msg.origin || "unknown";
-    chrome.storage.local.get("overrides", async ({ overrides = {} }) => {
-      if (Array.isArray(overrides)) overrides = {};
-      if (!overrides[origin]) overrides[origin] = [];
-      const exists = overrides[origin].some(o => o.selector === msg.selector);
-      if (!exists) {
-        overrides[origin].push({ selector: msg.selector, tag: msg.tag, enabled: true });
-        await chrome.storage.local.set({ overrides });
+  if (msg?.type === "fetch-css") {
+    if (sender.frameId !== undefined && sender.frameId !== 0) {
+      sendResponse({ ok: false, error: "CSS fetch is only allowed from the top frame." });
+      return false;
+    }
+    if (!matcher.isHttpUrl(sender.tab?.url) || !matcher.isHttpUrl(msg.url)) {
+      sendResponse({ ok: false, error: "Invalid CSS fetch URL." });
+      return false;
+    }
+    (async () => {
+      const { darkSites = [] } = await chrome.storage.local.get("darkSites");
+      if (matcher.resolveSiteMode(darkSites, sender.tab.url) !== "dynamic") {
+        sendResponse({ ok: false, error: "Dynamic mode is not enabled for this tab." });
+        return;
       }
-      sendResponse({ ok: true, duplicate: exists });
-    });
+      const res = await fetchExternalStylesheet(msg.url, sender.tab.url);
+      sendResponse(res);
+    })();
+    return true;
+  }
+
+  if (msg?.type === "picked") {
+    if (sender.frameId !== undefined && sender.frameId !== 0) {
+      sendResponse({ ok: false, error: "Element picker only runs in the top frame." });
+      return false;
+    }
+    const tabUrl = sender.tab?.url;
+    if (!matcher.isHttpUrl(tabUrl)) {
+      sendResponse({ ok: false, error: "Unsupported tab URL." });
+      return false;
+    }
+    const selector = typeof msg.selector === "string" ? msg.selector.trim() : "";
+    if (!selector || selector.length > 512) {
+      sendResponse({ ok: false, error: "Invalid selector." });
+      return false;
+    }
+    const tag = typeof msg.tag === "string" ? msg.tag.slice(0, 32).toLowerCase() : "";
+    const origin = new URL(tabUrl).origin;
+
+    (async () => {
+      try {
+        let { overrides = {} } = await chrome.storage.local.get("overrides");
+        if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) {
+          overrides = {};
+        }
+        if (!Array.isArray(overrides[origin])) {
+          overrides[origin] = [];
+        }
+        const exists = overrides[origin].some((o) => o.selector === selector);
+        if (!exists) {
+          overrides[origin].push({ selector, tag, enabled: true });
+          await chrome.storage.local.set({ overrides });
+        }
+        sendResponse({ ok: true, duplicate: exists });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to save override." });
+      }
+    })();
     return true;
   }
 });

@@ -1,28 +1,193 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+<meta charset="utf-8">
+<title>Dark Inverter</title>
 <style>
-  :root { --bg:#fff; --fg:#222; --track-off:#ccc; --track-on:#4a90d9; --knob:#fff; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#1e1e1e; --fg:#e0e0e0; --track-off:#555; } }
-  body { width:140px; padding:10px; background:var(--bg); color:var(--fg); font-family:sans-serif; font-size:13px; display:flex; flex-direction:column; align-items:center; }
-  .row { display:flex; align-items:center; gap:8px; }
-  .label { font-size:13px; }
-  .toggle { position:relative; width:40px; height:22px; background:var(--track-off); border-radius:11px; cursor:pointer; transition:background 0.2s; flex-shrink:0; }
-  .toggle.on { background:var(--track-on); }
-  .toggle::after { content:""; position:absolute; top:3px; left:3px; width:16px; height:16px; border-radius:50%; background:var(--knob); transition:transform 0.2s; }
-  .toggle.on::after { transform:translateX(18px); }
-  #pick { margin-top:8px; font-size:11px; padding:4px 8px; border:1px solid #888; border-radius:4px; cursor:pointer; background:transparent; color:var(--fg); }
-  #pick:hover { background:rgba(128,128,128,0.1); }
-  #manage { font-size:11px; color:#888; cursor:pointer; margin-top:6px; }
+  :root {
+    --bg: #fff;
+    --fg: #222;
+    --muted: #666;
+    --surface: #f2f2f2;
+    --border: #ccc;
+    --track-off: #ccc;
+    --track-on: #4a90d9;
+    --knob: #fff;
+    --hover: rgba(128, 128, 128, 0.12);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1e1e1e;
+      --fg: #e0e0e0;
+      --muted: #aaa;
+      --surface: #2a2a2a;
+      --border: #555;
+      --track-off: #555;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    width: 210px;
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .label {
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .sub-label {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .toggle {
+    position: relative;
+    width: 40px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    background: var(--track-off);
+    border-radius: 11px;
+    cursor: pointer;
+    transition: background 0.2s;
+    flex-shrink: 0;
+  }
+  .toggle.sm {
+    width: 34px;
+    height: 18px;
+    border-radius: 9px;
+  }
+  .toggle.on { background: var(--track-on); }
+  .toggle:disabled { opacity: 0.45; cursor: not-allowed; }
+  .toggle::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--knob);
+    transition: transform 0.2s;
+  }
+  .toggle.sm::after {
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+  }
+  .toggle.on::after { transform: translateX(18px); }
+  .toggle.sm.on::after { transform: translateX(16px); }
+
+  .mode-group {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
+    padding: 2px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .mode-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .mode-btn[aria-pressed="true"] {
+    background: var(--track-on);
+    color: #fff;
+  }
+  .mode-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .rule-info {
+    width: 100%;
+    text-align: center;
+    font-size: 11px;
+    color: var(--muted);
+    word-break: break-all;
+    line-height: 1.3;
+  }
+  #pick {
+    width: 100%;
+    font-size: 12px;
+    padding: 5px 8px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    cursor: pointer;
+    background: transparent;
+    color: var(--fg);
+  }
+  #pick:hover:not(:disabled) { background: var(--hover); }
+  #pick:disabled { opacity: 0.45; cursor: not-allowed; }
+  #manage {
+    align-self: center;
+    background: none;
+    border: none;
+    padding: 2px 6px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  #manage:hover { color: var(--fg); background: var(--hover); }
+  button:focus-visible {
+    outline: 2px solid var(--track-on);
+    outline-offset: 2px;
+  }
 </style>
 </head>
 <body>
   <div class="row">
-    <span class="label">Dark</span>
-    <div id="toggle" class="toggle"></div>
+    <span class="label" id="darkLabel">Dark</span>
+    <button
+      id="toggle"
+      class="toggle"
+      type="button"
+      role="switch"
+      aria-checked="false"
+      aria-labelledby="darkLabel"
+    ></button>
   </div>
-  <button id="pick">Pick element</button>
-  <div id="manage">Manage</div>
+
+  <div class="mode-group" role="group" aria-label="Theme engine mode">
+    <button id="modeDynamic" class="mode-btn" type="button" aria-pressed="true">Dynamic</button>
+    <button id="modeInvert" class="mode-btn" type="button" aria-pressed="false">Invert</button>
+  </div>
+
+  <div class="row">
+    <span class="sub-label" id="contrastLabel">Auto-contrast</span>
+    <button
+      id="autoContrast"
+      class="toggle sm on"
+      type="button"
+      role="switch"
+      aria-checked="true"
+      aria-labelledby="contrastLabel"
+    ></button>
+  </div>
+
+  <div id="ruleInfo" class="rule-info" hidden></div>
+  <button id="pick" type="button">Pick element</button>
+  <button id="manage" type="button">Manage sites</button>
+  <script src="site-matcher.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

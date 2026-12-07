@@ -1,0 +1,734 @@
+// dynamic-engine.js — Semantic CSS Dynamic Theme Engine (zero filter on body/html) + WCAG Auto-Contrast Guard.
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) {
+    module.exports = api;
+  }
+  root.DarkInverterDynamic = api;
+})(typeof globalThis !== "undefined" ? globalThis : self, function () {
+  "use strict";
+
+  const INLINE_COLOR_PROPS = [
+    ["background-color", "bg"],
+    ["color", "text"],
+    ["-webkit-text-fill-color", "text"],
+    ["caret-color", "text"],
+    ["border-color", "border"],
+    ["border-top-color", "border"],
+    ["border-right-color", "border"],
+    ["border-bottom-color", "border"],
+    ["border-left-color", "border"],
+    ["outline-color", "border"],
+    ["fill", "text"],
+    ["stroke", "border"],
+  ];
+
+  const TEXT_INPUT_TYPES = new Set([
+    "", "text", "search", "email", "url", "tel", "password", "number", "date", "time", "datetime-local",
+  ]);
+
+  const CONTRAST_TARGET_SELECTOR =
+    "a, p, span, div, li, td, th, h1, h2, h3, h4, h5, h6, label, button, small, strong, em, code, dt, dd, input, textarea, select, [contenteditable]";
+
+  const MAX_CONTRAST_SCAN = 3000;
+  const MAX_INLINE_SCAN = 2000;
+
+  function buildBaseDynamicCSS(targetTheme) {
+    if (targetTheme === "light") {
+      return [
+        'html[data-dark-inverter-dynamic="light"] { background-color: #fafafa; color: #171717; color-scheme: light; }',
+        ':where(html[data-dark-inverter-dynamic="light"] body) { background-color: #fafafa; color: #171717; }',
+        ':where(html[data-dark-inverter-dynamic="light"] a) { color: #1a56db; }',
+        ':where(html[data-dark-inverter-dynamic="light"] input, html[data-dark-inverter-dynamic="light"] textarea, html[data-dark-inverter-dynamic="light"] select) { background-color: #ffffff; color: #171717; caret-color: #171717; border-color: #cccccc; }',
+        ':where(html[data-dark-inverter-dynamic="light"] input::placeholder, html[data-dark-inverter-dynamic="light"] textarea::placeholder) { color: #666666; opacity: 1; }',
+      ].join("\n");
+    }
+    return [
+      'html[data-dark-inverter-dynamic="dark"] { background-color: #131313; color: #e4e4e4; color-scheme: dark; }',
+      'html[data-dark-inverter-dynamic="dark"] iframe { color-scheme: normal; }',
+      ':where(html[data-dark-inverter-dynamic="dark"] body) { background-color: #131313; color: #e4e4e4; }',
+      ':where(html[data-dark-inverter-dynamic="dark"] a) { color: #7cb4ff; }',
+      ':where(html[data-dark-inverter-dynamic="dark"] input, html[data-dark-inverter-dynamic="dark"] textarea, html[data-dark-inverter-dynamic="dark"] select) { background-color: #1e1e1e; color: #e4e4e4; caret-color: #e4e4e4; border-color: #3a3a3a; }',
+      ':where(html[data-dark-inverter-dynamic="dark"] input::placeholder, html[data-dark-inverter-dynamic="dark"] textarea::placeholder) { color: #9a9a9a; opacity: 1; }',
+    ].join("\n");
+  }
+
+  function isTextFormControl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "INPUT") {
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      return TEXT_INPUT_TYPES.has(type);
+    }
+    return Boolean(el.isContentEditable);
+  }
+
+  function compositeOver(fg, bg) {
+    const a = fg.a ?? 1;
+    return {
+      r: Math.round(fg.r * a + bg.r * (1 - a)),
+      g: Math.round(fg.g * a + bg.g * (1 - a)),
+      b: Math.round(fg.b * a + bg.b * (1 - a)),
+      a: 1,
+    };
+  }
+
+  function hasDirectNonWhitespaceText(el) {
+    if (!el || !el.childNodes) return false;
+    for (const child of el.childNodes) {
+      if (child.nodeType === 3 && child.data && child.data.trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function createDynamicEngine({ doc, colorEngine, domProcessor, getComputedStyleFn, fetchCss }) {
+    const d = doc || document;
+    const getCS = getComputedStyleFn || ((el) => getComputedStyle(el));
+    const fetchExternalCss = fetchCss || (async () => ({ ok: false }));
+
+    let active = false;
+    let targetTheme = "dark";
+    let themeDetectedWithBody = false;
+    let autoContrastEnabled = true;
+    let runId = 0;
+
+    let baseStyleEl = null;
+    const processedSources = new Map(); // source Node -> { raw, href, loaded, inFlightHref, styleEl }
+    const injectedShadowStyles = new Set(); // <style> inside shadow roots
+    const savedInlineProps = new Map(); // Element -> Map<prop, { hadVal, value, priority }>
+    const savedContrastColors = new Map(); // Element -> { hadColor, value, priority }
+
+    function isOwnStyle(el) {
+      return (
+        el.hasAttribute("data-dark-inverter-dynamic") ||
+        el.hasAttribute("data-dark-inverter-dynamic-base") ||
+        el.hasAttribute("data-dark-inverter-shadow")
+      );
+    }
+
+    function isProtectedElement(el) {
+      if (!el || el.nodeType !== 1) return true;
+      if (typeof el.closest === "function") {
+        if (el.closest('[data-dark-inverter-override="none"]')) return true;
+        if (domProcessor.VIDEO_PLAYER_SELECTOR && el.closest(domProcessor.VIDEO_PLAYER_SELECTOR)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function detectTargetTheme() {
+      if (!d.body) return "dark";
+      const htmlEl = d.documentElement;
+      const prevPreload = htmlEl ? htmlEl.getAttribute("data-dark-inverter-preload") : null;
+      const prevDyn = htmlEl ? htmlEl.getAttribute("data-dark-inverter-dynamic") : null;
+      const ownStyles = [];
+      if (baseStyleEl) ownStyles.push(baseStyleEl);
+      for (const entry of processedSources.values()) {
+        if (entry && entry.styleEl) ownStyles.push(entry.styleEl);
+      }
+      if (htmlEl) {
+        if (prevPreload !== null) htmlEl.removeAttribute("data-dark-inverter-preload");
+        if (prevDyn !== null) htmlEl.removeAttribute("data-dark-inverter-dynamic");
+      }
+      for (const s of ownStyles) s.disabled = true;
+      try {
+        const bodyStyle = getCS(d.body);
+        const textColors = [bodyStyle.color];
+        const contentEl = d.querySelector("main, article, #content, .mw-body, ytd-app");
+        if (contentEl && contentEl !== d.body) {
+          textColors.push(getCS(contentEl).color);
+        }
+        const isDarkSource = domProcessor.detectDarkSourceTheme({
+          bodyBg: bodyStyle.backgroundColor,
+          textColors,
+        });
+        themeDetectedWithBody = true;
+        return isDarkSource ? "light" : "dark";
+      } catch {
+        return "dark";
+      } finally {
+        for (const s of ownStyles) s.disabled = false;
+        if (htmlEl) {
+          if (prevPreload !== null) htmlEl.setAttribute("data-dark-inverter-preload", prevPreload);
+          if (prevDyn !== null) htmlEl.setAttribute("data-dark-inverter-dynamic", prevDyn);
+        }
+      }
+    }
+
+    function getHostContainer() {
+      return d.head || d.documentElement;
+    }
+
+    function ensureBaseStyle() {
+      const container = getHostContainer();
+      if (!container) return;
+      if (!baseStyleEl) {
+        baseStyleEl = d.createElement("style");
+        baseStyleEl.setAttribute("data-dark-inverter-dynamic-base", "1");
+        if (container.firstChild && typeof container.insertBefore === "function") {
+          container.insertBefore(baseStyleEl, container.firstChild);
+        } else {
+          container.appendChild(baseStyleEl);
+        }
+      }
+      baseStyleEl.textContent = buildBaseDynamicCSS(targetTheme);
+    }
+
+    /**
+     * Inserts each rewritten <style> immediately after its source element so CSS cascade order
+     * between site stylesheets (e.g. Sheet B setting background: transparent after Sheet A) is preserved.
+     */
+    function upsertTransformedStyle(sourceNode, transformedCss, fallbackContainer, isShadow) {
+      const existing = processedSources.get(sourceNode) || {};
+      if (!transformedCss) {
+        if (existing.styleEl) {
+          existing.styleEl.remove();
+          injectedShadowStyles.delete(existing.styleEl);
+        }
+        existing.transformedCss = "";
+        existing.styleEl = null;
+        processedSources.set(sourceNode, existing);
+        return;
+      }
+
+      let styleEl = existing.styleEl;
+      const isNew = !styleEl;
+      if (!styleEl) {
+        styleEl = d.createElement("style");
+        styleEl.setAttribute("data-dark-inverter-dynamic", "1");
+        if (isShadow) injectedShadowStyles.add(styleEl);
+      }
+
+      if (styleEl.textContent !== transformedCss) {
+        styleEl.textContent = transformedCss;
+      }
+
+      // Only insert on creation or if detached — keep positioned immediately after sourceNode
+      if (isNew || !styleEl.parentNode) {
+        if (
+          sourceNode &&
+          sourceNode.nodeType === 1 &&
+          sourceNode.parentNode &&
+          typeof sourceNode.parentNode.insertBefore === "function"
+        ) {
+          sourceNode.parentNode.insertBefore(styleEl, sourceNode.nextSibling || null);
+        } else if (fallbackContainer) {
+          fallbackContainer.appendChild(styleEl);
+        }
+      }
+
+      existing.transformedCss = transformedCss;
+      existing.styleEl = styleEl;
+      processedSources.set(sourceNode, existing);
+    }
+
+    function serializeRulesWithImports(rules, visitedSheets = new Set()) {
+      const out = [];
+      for (const rule of Array.from(rules)) {
+        if (rule && rule.styleSheet && !visitedSheets.has(rule.styleSheet)) {
+          visitedSheets.add(rule.styleSheet);
+          try {
+            if (rule.styleSheet.cssRules) {
+              out.push(serializeRulesWithImports(rule.styleSheet.cssRules, visitedSheets));
+              continue;
+            }
+          } catch {
+            // Cross-origin @import — skip safely
+          }
+        }
+        if (rule && typeof rule.cssText === "string") {
+          out.push(rule.cssText);
+        }
+      }
+      return out.join("\n");
+    }
+
+    function inspectSheetAccess(linkEl) {
+      if (!linkEl.sheet) {
+        return { state: "pending", css: null };
+      }
+      try {
+        const rules = linkEl.sheet.cssRules;
+        if (!rules) return { state: "pending", css: null };
+        return { state: "readable", css: serializeRulesWithImports(rules) };
+      } catch {
+        return { state: "cross-origin", css: null };
+      }
+    }
+
+    function isSameOriginUrl(href) {
+      try {
+        const pageOrigin =
+          (d.location && d.location.origin) ||
+          (typeof location !== "undefined" && location.origin) ||
+          "";
+        if (!pageOrigin) return false;
+        return new URL(href, pageOrigin).origin === pageOrigin;
+      } catch {
+        return false;
+      }
+    }
+
+    async function processStylesheetsInRoot(root, myRunId, isShadow) {
+      const fallbackContainer = isShadow ? root : getHostContainer();
+      if (!fallbackContainer) return;
+
+      // 1. Inline <style> elements (also extract same-origin @import rules via s.sheet when available)
+      const styleEls = root.querySelectorAll("style");
+      for (const s of styleEls) {
+        if (myRunId !== runId || !active) return;
+        if (isOwnStyle(s)) continue;
+        let raw = s.textContent || "";
+        if (/@import\b/i.test(raw) && s.sheet) {
+          try {
+            if (s.sheet.cssRules) raw = serializeRulesWithImports(s.sheet.cssRules);
+          } catch {
+            // Fall back to textContent
+          }
+        }
+        const prev = processedSources.get(s);
+        if (prev && prev.raw === raw) continue;
+        const transformed = colorEngine.transformCssText(raw, targetTheme);
+        upsertTransformedStyle(s, transformed, fallbackContainer, isShadow);
+        const entry = processedSources.get(s);
+        if (entry) entry.raw = raw;
+      }
+
+      // 2. <link rel="stylesheet"> elements
+      const linkEls = root.querySelectorAll('link[rel~="stylesheet"]');
+      const pendingFetches = [];
+      for (const link of linkEls) {
+        if (myRunId !== runId || !active) return;
+        const href = link.href || link.getAttribute("href") || "";
+        if (!href) continue;
+
+        const prev = processedSources.get(link) || {};
+        if (prev.href === href && (prev.loaded || prev.inFlightHref === href)) continue;
+
+        const access = inspectSheetAccess(link);
+        if (access.state === "readable") {
+          const transformed = colorEngine.transformCssText(access.css, targetTheme);
+          upsertTransformedStyle(link, transformed, fallbackContainer, isShadow);
+          const entry = processedSources.get(link) || {};
+          entry.href = href;
+          entry.loaded = true;
+          entry.inFlightHref = null;
+          processedSources.set(link, entry);
+        } else if (access.state === "pending" && isSameOriginUrl(href)) {
+          // Same-origin stylesheet still downloading — wait for native load instead of double-fetching without cookies
+          if (!prev.loadListenerAttached && typeof link.addEventListener === "function") {
+            prev.loadListenerAttached = true;
+            processedSources.set(link, prev);
+            link.addEventListener(
+              "load",
+              () => {
+                if (active) processStylesheetsInRoot(root, runId, isShadow);
+              },
+              { once: true }
+            );
+          }
+        } else if (access.state === "cross-origin" && /^https?:\/\//i.test(href)) {
+          prev.href = href;
+          prev.inFlightHref = href;
+          processedSources.set(link, prev);
+          pendingFetches.push(
+            (async () => {
+              try {
+                const res = await fetchExternalCss(href);
+                if (myRunId !== runId || !active) return;
+                const entry = processedSources.get(link) || {};
+                entry.inFlightHref = null;
+                if (res && res.ok && typeof res.css === "string") {
+                  const transformed = colorEngine.transformCssText(res.css, targetTheme);
+                  upsertTransformedStyle(link, transformed, fallbackContainer, isShadow);
+                  const updated = processedSources.get(link) || entry;
+                  updated.href = href;
+                  updated.loaded = true;
+                  updated.inFlightHref = null;
+                  processedSources.set(link, updated);
+                } else {
+                  processedSources.set(link, entry);
+                }
+              } catch {
+                const entry = processedSources.get(link);
+                if (entry) entry.inFlightHref = null;
+              }
+            })()
+          );
+        }
+      }
+
+      if (pendingFetches.length > 0) {
+        await Promise.allSettled(pendingFetches);
+      }
+
+      // 3. Adopted stylesheets (Shadow DOM / Constructable Stylesheets) — cached by serialized CSS text
+      if (isShadow && Array.isArray(root.adoptedStyleSheets) && root.adoptedStyleSheets.length > 0) {
+        try {
+          const adoptedCss = root.adoptedStyleSheets
+            .map((sheet) => Array.from(sheet.cssRules || []).map((r) => r.cssText).join("\n"))
+            .join("\n");
+          const prev = processedSources.get(root);
+          if (adoptedCss && (!prev || prev.raw !== adoptedCss)) {
+            const transformed = colorEngine.transformCssText(adoptedCss, targetTheme);
+            upsertTransformedStyle(root, transformed, fallbackContainer, true);
+            const entry = processedSources.get(root);
+            if (entry) entry.raw = adoptedCss;
+          }
+        } catch {
+          // Cross-origin adopted sheet — skip safely
+        }
+      }
+    }
+
+    function restoreInlineStylesForElement(el) {
+      const propMap = savedInlineProps.get(el);
+      if (!propMap) return;
+      for (const [prop, saved] of propMap.entries()) {
+        if (saved.hadVal) {
+          el.style.setProperty(prop, saved.value, saved.priority || "");
+        } else {
+          el.style.removeProperty(prop);
+        }
+      }
+      savedInlineProps.delete(el);
+    }
+
+    function restoreContrastForElement(el) {
+      const saved = savedContrastColors.get(el);
+      if (!saved) return;
+      for (const [prop, info] of Object.entries(saved)) {
+        if (info.hadVal) {
+          el.style.setProperty(prop, info.value, info.priority || "");
+        } else {
+          el.style.removeProperty(prop);
+        }
+      }
+      el.removeAttribute("data-dark-inverter-contrast");
+      savedContrastColors.delete(el);
+    }
+
+    function restoreProtectedElements() {
+      for (const el of Array.from(savedInlineProps.keys())) {
+        if (isProtectedElement(el)) restoreInlineStylesForElement(el);
+      }
+      for (const el of Array.from(savedContrastColors.keys())) {
+        if (isProtectedElement(el)) restoreContrastForElement(el);
+      }
+    }
+
+    function rewriteInlineStyles(root) {
+      if (!active || !root) return;
+      const targets = [];
+      if (root.nodeType === 1 && root.hasAttribute("style")) targets.push(root);
+      if (typeof root.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll("[style]")) targets.push(el);
+      }
+
+      let count = 0;
+      for (const el of targets) {
+        if (count >= MAX_INLINE_SCAN) break;
+        if (isProtectedElement(el)) {
+          restoreInlineStylesForElement(el);
+          continue;
+        }
+        if (el.hasAttribute("data-dark-inverter-contrast")) continue;
+
+        let changed = false;
+        let propMap = savedInlineProps.get(el);
+
+        for (const [prop, role] of INLINE_COLOR_PROPS) {
+          const val = el.style.getPropertyValue(prop);
+          if (!val) continue;
+          const next = colorEngine.transformValueColors(val, role, targetTheme);
+          if (next !== val) {
+            const priority =
+              typeof el.style.getPropertyPriority === "function"
+                ? el.style.getPropertyPriority(prop)
+                : "";
+            if (!propMap) {
+              propMap = new Map();
+              savedInlineProps.set(el, propMap);
+            }
+            if (!propMap.has(prop)) {
+              propMap.set(prop, { hadVal: true, value: val, priority });
+            }
+            el.style.setProperty(prop, next, priority);
+            changed = true;
+          }
+        }
+        if (changed) count++;
+      }
+    }
+
+    function restoreInlineStyles() {
+      for (const el of Array.from(savedInlineProps.keys())) {
+        restoreInlineStylesForElement(el);
+      }
+      savedInlineProps.clear();
+    }
+
+    function getEffectiveBackground(el) {
+      const canvas =
+        targetTheme === "light"
+          ? { r: 250, g: 250, b: 250, a: 1 }
+          : { r: 19, g: 19, b: 19, a: 1 };
+      const layers = [];
+      let cur = el;
+      let base = canvas;
+      let accumulatedAlpha = 0;
+
+      while (cur && cur.nodeType === 1) {
+        let cs;
+        try {
+          cs = getCS(cur);
+        } catch {
+          cs = null;
+        }
+        if (cs) {
+          const parsed = colorEngine.parseColor(cs.backgroundColor);
+          if (parsed && parsed.a > 0) {
+            if (parsed.a >= 0.99) {
+              base = { r: parsed.r, g: parsed.g, b: parsed.b, a: 1 };
+              accumulatedAlpha = 1;
+              break;
+            }
+            layers.push(parsed);
+            accumulatedAlpha = 1 - (1 - accumulatedAlpha) * (1 - parsed.a);
+            // Once a solid/high-opacity card or sidebar (>= 70% opacity) is hit, stop walking
+            // so a distant hero background-image on <body> does not disable contrast fixes inside cards.
+            if (accumulatedAlpha >= 0.7) {
+              break;
+            }
+          }
+          // Skip auto-contrast only when text sits directly over a photo/gradient without an opaque card behind it
+          if (cs.backgroundImage && cs.backgroundImage !== "none") {
+            return null;
+          }
+        }
+        cur = cur.parentElement;
+      }
+
+      let result = base;
+      for (let i = layers.length - 1; i >= 0; i--) {
+        result = compositeOver(layers[i], result);
+      }
+      return result;
+    }
+
+    function restoreContrastFixes() {
+      for (const el of Array.from(savedContrastColors.keys())) {
+        restoreContrastForElement(el);
+      }
+      savedContrastColors.clear();
+    }
+
+    /**
+     * Two-phase (pure read pass -> batched write pass) WCAG AA auto-contrast pass
+     * to prevent forced synchronous layout thrashing.
+     */
+    function runAutoContrast(root) {
+      if (!active || !autoContrastEnabled || !root) return;
+
+      const candidates = [];
+      if (root.nodeType === 1 && typeof root.matches === "function" && root.matches(CONTRAST_TARGET_SELECTOR)) {
+        candidates.push(root);
+      }
+      if (typeof root.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll(CONTRAST_TARGET_SELECTOR)) {
+          candidates.push(el);
+        }
+      }
+
+      const pendingWrites = [];
+      let checked = 0;
+
+      // Pure READ phase (zero DOM mutations)
+      for (const el of candidates) {
+        if (checked >= MAX_CONTRAST_SCAN) break;
+        if (isProtectedElement(el)) continue;
+        const isInput = isTextFormControl(el);
+        if (!isInput && !hasDirectNonWhitespaceText(el)) continue;
+
+        let cs;
+        try {
+          cs = getCS(el);
+        } catch {
+          continue;
+        }
+        if (cs.display === "none" || cs.visibility === "hidden") continue;
+
+        // For form inputs, prefer -webkit-text-fill-color if set, else color
+        const rawFg = (isInput && cs.webkitTextFillColor) || cs.color;
+        const fg = colorEngine.parseColor(rawFg);
+        if (!fg || fg.a < 0.2) continue;
+
+        checked++;
+        const bg = getEffectiveBackground(el);
+        if (!bg) continue;
+        const ratio = colorEngine.contrastRatio(fg, bg);
+        if (ratio >= 4.5) continue;
+
+        const fixed = colorEngine.ensureContrast(fg, bg, 4.5);
+        pendingWrites.push({ el, isInput, formatted: colorEngine.formatColor(fixed) });
+      }
+
+      // Batched WRITE phase
+      for (const { el, isInput, formatted } of pendingWrites) {
+        const propsToSet = isInput
+          ? ["color", "-webkit-text-fill-color", "caret-color"]
+          : ["color"];
+        if (!savedContrastColors.has(el)) {
+          const snapshot = {};
+          for (const prop of propsToSet) {
+            const prevVal = el.style.getPropertyValue(prop);
+            const prevPri =
+              typeof el.style.getPropertyPriority === "function"
+                ? el.style.getPropertyPriority(prop)
+                : "";
+            snapshot[prop] = { hadVal: Boolean(prevVal), value: prevVal, priority: prevPri };
+          }
+          savedContrastColors.set(el, snapshot);
+        }
+        for (const prop of propsToSet) {
+          el.style.setProperty(prop, formatted, "important");
+        }
+        el.setAttribute("data-dark-inverter-contrast", "1");
+      }
+    }
+
+    async function enable({ autoContrast = true } = {}) {
+      const myRunId = ++runId;
+      autoContrastEnabled = Boolean(autoContrast);
+
+      if (!active) {
+        targetTheme = detectTargetTheme();
+        active = true;
+      }
+
+      if (d.documentElement) {
+        d.documentElement.setAttribute("data-dark-inverter-dynamic", targetTheme);
+      }
+      ensureBaseStyle();
+
+      await processStylesheetsInRoot(d, myRunId, false);
+      if (myRunId !== runId || !active) return;
+
+      if (d.body) {
+        restoreProtectedElements();
+        rewriteInlineStyles(d.body);
+        if (autoContrastEnabled) {
+          runAutoContrast(d.body);
+        } else {
+          restoreContrastFixes();
+        }
+      }
+    }
+
+    async function refresh({
+      autoContrast = autoContrastEnabled,
+      redetectTheme = false,
+      rescanStylesheets = true,
+      roots = null,
+    } = {}) {
+      if (!active) return;
+      autoContrastEnabled = Boolean(autoContrast);
+
+      if (d.body && (redetectTheme || !themeDetectedWithBody)) {
+        const nextTheme = detectTargetTheme();
+        if (nextTheme !== targetTheme) {
+          runId++;
+          targetTheme = nextTheme;
+          if (d.documentElement) {
+            d.documentElement.setAttribute("data-dark-inverter-dynamic", targetTheme);
+          }
+          ensureBaseStyle();
+          for (const entry of processedSources.values()) {
+            if (entry) {
+              entry.raw = undefined;
+              entry.loaded = false;
+              entry.inFlightHref = null;
+            }
+          }
+          restoreContrastFixes();
+          restoreInlineStyles();
+          rescanStylesheets = true;
+          roots = null;
+        }
+      }
+
+      const myRunId = runId;
+      if (rescanStylesheets) {
+        await processStylesheetsInRoot(d, myRunId, false);
+        if (myRunId !== runId || !active) return;
+      }
+
+      restoreProtectedElements();
+      const targetRoots = Array.isArray(roots) && roots.length > 0 ? roots : d.body ? [d.body] : [];
+      for (const r of targetRoots) {
+        rewriteInlineStyles(r);
+      }
+      if (autoContrastEnabled) {
+        for (const r of targetRoots) {
+          runAutoContrast(r);
+        }
+      } else {
+        restoreContrastFixes();
+      }
+    }
+
+    async function processShadowRoot(shadowRoot) {
+      if (!active || !shadowRoot) return;
+      const myRunId = runId;
+      await processStylesheetsInRoot(shadowRoot, myRunId, true);
+      if (myRunId !== runId || !active) return;
+      rewriteInlineStyles(shadowRoot);
+      if (autoContrastEnabled) {
+        runAutoContrast(shadowRoot);
+      }
+    }
+
+    function disable() {
+      runId++;
+      active = false;
+      themeDetectedWithBody = false;
+      if (d.documentElement) {
+        d.documentElement.removeAttribute("data-dark-inverter-dynamic");
+      }
+      if (baseStyleEl) {
+        baseStyleEl.remove();
+        baseStyleEl = null;
+      }
+      for (const entry of processedSources.values()) {
+        if (entry && entry.styleEl) entry.styleEl.remove();
+      }
+      processedSources.clear();
+      for (const s of injectedShadowStyles) {
+        s.remove();
+      }
+      injectedShadowStyles.clear();
+      restoreContrastFixes();
+      restoreInlineStyles();
+    }
+
+    return {
+      enable,
+      refresh,
+      processShadowRoot,
+      runAutoContrast,
+      restoreContrastFixes,
+      disable,
+      getTargetTheme: () => targetTheme,
+      isActive: () => active,
+    };
+  }
+
+  return {
+    createDynamicEngine,
+    buildBaseDynamicCSS,
+  };
+});

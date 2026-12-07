@@ -1,37 +1,175 @@
-html {
+/* dark-mode.css — Applied at document_start for zero white flash during page load. */
+
+/* Zero-flash loading shield painted before first paint while Dynamic or Invert mode initializes */
+html[data-dark-inverter-preload="on"]:root {
+  background: #121212 !important;
+}
+
+/* Paint root canvas dark immediately before <body> parses — do NOT force color-scheme: dark here,
+   because color-scheme inherits into <body> and causes native controls (<audio>, inputs) and
+   light-dark() sites to render dark before body's invert() flips them back to light/washed-out gray. */
+html[data-dark-inverter="on"]:root {
   background: #000 !important;
 }
-body {
-  filter: invert(100%) hue-rotate(180deg) !important;
+
+/* Zero-specificity fallback white base for <body> on light-source sites that set no body background */
+:where(html[data-dark-inverter="on"] body) {
+  background-color: #fff;
+}
+
+/* When inverting an already-dark site (e.g. dark wikis with semi-transparent overlays, YouTube Dark),
+   use a white html backdrop and black zero-specificity body fallback so overlays invert to crisp white
+   instead of muddy gray. */
+html[data-dark-inverter="on"][data-dark-inverter-source="dark"]:root {
   background: #fff !important;
 }
-img, canvas, svg, embed, object {
+
+:where(html[data-dark-inverter="on"][data-dark-inverter-source="dark"] body) {
+  background-color: #000;
+}
+
+/* Invert page body */
+html[data-dark-inverter="on"]:root body {
   filter: invert(100%) hue-rotate(180deg) !important;
 }
-video {
+
+/* Counter-invert media, dedicated dark video player boxes, raster images inside SVGs,
+   background-image elements, and color emojis.
+   NOTE: Bare <svg> is intentionally NOT counter-inverted so monochrome UI icons (YouTube, GitHub, etc.)
+   invert cleanly alongside the UI instead of turning white-on-white or black-on-black. */
+html[data-dark-inverter="on"]:root body :where(
+  img,
+  video,
+  iframe,
+  canvas,
+  embed,
+  object,
+  svg image,
+  g-emoji,
+  di-emoji,
+  [data-dark-inverter-bg],
+  .html5-video-player,
+  .video-js,
+  .plyr,
+  .jwplayer,
+  .shaka-video-container,
+  .flowplayer,
+  .dplayer,
+  .artplayer-app,
+  .bpx-player-container,
+  .vds-media
+) {
   filter: invert(100%) hue-rotate(180deg) !important;
 }
-iframe {
-  filter: invert(100%) hue-rotate(180deg) !important;
+
+/* Give wrapped native Unicode emojis a stable filter box in Chromium */
+html[data-dark-inverter="on"]:root body di-emoji {
+  display: inline-block;
 }
-video:fullscreen,
-video:-webkit-full-screen,
-:fullscreen video,
-:-webkit-full-screen video,
-iframe:fullscreen,
-iframe:-webkit-full-screen,
-:fullscreen iframe,
-:-webkit-full-screen iframe,
-embed:fullscreen,
-embed:-webkit-full-screen,
-:fullscreen embed,
-:-webkit-full-screen embed,
-object:fullscreen,
-object:-webkit-full-screen,
-:fullscreen object,
-:-webkit-full-screen object {
+
+/* Cancel nested counter-inversion so media inside a counter-inverted player container or wrapper is not triple-inverted */
+html[data-dark-inverter="on"]:root body :where(
+  img,
+  video,
+  iframe,
+  canvas,
+  embed,
+  object,
+  g-emoji,
+  [data-dark-inverter-bg],
+  [data-dark-inverter-override="invert"],
+  .html5-video-player,
+  .video-js,
+  .plyr,
+  .jwplayer,
+  .shaka-video-container,
+  .flowplayer,
+  .dplayer,
+  .artplayer-app,
+  .bpx-player-container,
+  .vds-media
+) :where(
+  img,
+  video,
+  iframe,
+  canvas,
+  embed,
+  object,
+  svg image,
+  g-emoji,
+  di-emoji,
+  [data-dark-inverter-bg],
+  .html5-video-player,
+  .video-js,
+  .plyr,
+  .jwplayer,
+  .shaka-video-container,
+  .flowplayer,
+  .dplayer,
+  .artplayer-app,
+  .bpx-player-container,
+  .vds-media
+) {
   filter: none !important;
 }
-[data-v-] img, [data-v-] svg {
+
+/* Explicit user element overrides (higher specificity than automatic media rules) */
+html[data-dark-inverter="on"]:root body [data-dark-inverter-override="invert"] {
   filter: invert(100%) hue-rotate(180deg) !important;
+}
+
+html[data-dark-inverter="on"]:root body [data-dark-inverter-override="none"] {
+  filter: none !important;
+}
+
+/* Top-layer fullscreen elements escape body's filter — remove all counter-inversion inside fullscreen */
+html[data-dark-inverter="on"]:root body :fullscreen,
+html[data-dark-inverter="on"]:root body :-webkit-full-screen,
+html[data-dark-inverter="on"]:root body :fullscreen :where(
+  img,
+  video,
+  iframe,
+  canvas,
+  embed,
+  object,
+  svg image,
+  g-emoji,
+  di-emoji,
+  [data-dark-inverter-bg],
+  .html5-video-player,
+  .video-js,
+  .plyr,
+  .jwplayer,
+  .shaka-video-container,
+  .flowplayer,
+  .dplayer,
+  .artplayer-app,
+  .bpx-player-container,
+  .vds-media
+),
+html[data-dark-inverter="on"]:root body :-webkit-full-screen :where(
+  img,
+  video,
+  iframe,
+  canvas,
+  embed,
+  object,
+  svg image,
+  g-emoji,
+  di-emoji,
+  [data-dark-inverter-bg],
+  .html5-video-player,
+  .video-js,
+  .plyr,
+  .jwplayer,
+  .shaka-video-container,
+  .flowplayer,
+  .dplayer,
+  .artplayer-app,
+  .bpx-player-container,
+  .vds-media
+),
+html[data-dark-inverter="on"]:root body :fullscreen [data-dark-inverter-override],
+html[data-dark-inverter="on"]:root body :-webkit-full-screen [data-dark-inverter-override] {
+  filter: none !important;
 }

@@ -1,137 +1,289 @@
-// popup.js
+// popup.js — Extension action popup for toggling site dark mode, switching Dynamic/Invert mode, Auto-Contrast, and element picker.
+(function () {
+  "use strict";
 
-const toggle = document.getElementById("toggle");
+  const matcher = globalThis.DarkInverterMatcher;
+  const toggleBtn = document.getElementById("toggle");
+  const modeDynamicBtn = document.getElementById("modeDynamic");
+  const modeInvertBtn = document.getElementById("modeInvert");
+  const autoContrastBtn = document.getElementById("autoContrast");
+  const pickBtn = document.getElementById("pick");
+  const manageBtn = document.getElementById("manage");
+  const ruleInfoEl = document.getElementById("ruleInfo");
 
-async function init() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.url || !/^https?:/.test(tab.url)) return;
-  const origin = new URL(tab.url).origin;
-  const { darkSites = [] } = await chrome.storage.local.get("darkSites");
-  if (darkSites.includes(origin)) toggle.classList.add("on");
-}
+  let selectedMode = "dynamic";
 
-toggle.addEventListener("click", async () => {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.url || !/^https?:/.test(tab.url)) return;
-  const origin = new URL(tab.url).origin;
-  const { darkSites = [] } = await chrome.storage.local.get("darkSites");
-  const isEnabled = darkSites.includes(origin);
-  await chrome.storage.local.set({
-    darkSites: isEnabled ? darkSites.filter(s => s !== origin) : [...darkSites, origin]
-  });
-  toggle.classList.toggle("on");
-});
+  function setSwitchVisual(btn, isOn) {
+    btn.classList.toggle("on", isOn);
+    btn.setAttribute("aria-checked", isOn ? "true" : "false");
+  }
 
-document.getElementById("pick").addEventListener("click", async () => {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.url || !/^https?:/.test(tab.url)) return;
-  const origin = new URL(tab.url).origin;
+  function setModeVisual(mode) {
+    selectedMode = matcher.normalizeMode(mode);
+    modeDynamicBtn.setAttribute("aria-pressed", selectedMode === "dynamic" ? "true" : "false");
+    modeInvertBtn.setAttribute("aria-pressed", selectedMode === "invert" ? "true" : "false");
+  }
 
-  await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    func: (siteOrigin) => {
-      const box = document.createElement("div");
-      box.id = "picker-box";
-      Object.assign(box.style, {
-        position: "fixed", pointerEvents: "none", zIndex: "2147483646",
-        border: "2px solid #4a90d9", borderRadius: "2px",
-        display: "none", boxShadow: "0 0 0 99999px rgba(0,0,0,0.3)"
-      });
-      document.documentElement.appendChild(box);
+  function setRuleHint(text) {
+    if (text) {
+      ruleInfoEl.textContent = text;
+      ruleInfoEl.hidden = false;
+    } else {
+      ruleInfoEl.textContent = "";
+      ruleInfoEl.hidden = true;
+    }
+  }
 
-      const label = document.createElement("div");
-      label.textContent = "Click to select \u00b7 Esc to cancel";
-      Object.assign(label.style, {
-        position: "fixed", top: "10px", left: "50%", transform: "translateX(-50%)",
-        background: "#000", color: "#fff", padding: "6px 12px",
-        borderRadius: "4px", zIndex: "2147483647", fontFamily: "sans-serif", fontSize: "13px",
-        pointerEvents: "none"
-      });
-      document.documentElement.appendChild(label);
+  async function getActiveTab() {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return tab;
+  }
 
-      document.body.style.cursor = "crosshair";
+  async function refreshState() {
+    const { darkSites = [], autoContrast = true } = await chrome.storage.local.get([
+      "darkSites",
+      "autoContrast",
+    ]);
+    setSwitchVisual(autoContrastBtn, autoContrast !== false);
 
-      let currentTarget = null;
+    const tab = await getActiveTab();
+    if (!tab?.url || !matcher.isHttpUrl(tab.url)) {
+      toggleBtn.disabled = true;
+      modeDynamicBtn.disabled = true;
+      modeInvertBtn.disabled = true;
+      pickBtn.disabled = true;
+      setSwitchVisual(toggleBtn, false);
+      setRuleHint("Unavailable on this page");
+      return;
+    }
 
-      function cleanup() {
-        box.remove();
-        label.remove();
-        document.body.style.cursor = "";
-        currentTarget = null;
-        document.removeEventListener("click", onClick, true);
-        document.removeEventListener("mouseover", onHover, true);
-        document.removeEventListener("keydown", onKey, true);
-        document.removeEventListener("scroll", onScroll, true);
+    toggleBtn.disabled = false;
+    modeDynamicBtn.disabled = false;
+    modeInvertBtn.disabled = false;
+    pickBtn.disabled = false;
+
+    const matched = matcher.findMatchingSites(darkSites, tab.url);
+    const active = matched.length > 0;
+    setSwitchVisual(toggleBtn, active);
+
+    const resolved = matcher.resolveSiteMode(darkSites, tab.url);
+    setModeVisual(resolved || selectedMode);
+
+    const origin = new URL(tab.url).origin;
+    const hints = [];
+    if (active && matched.every((m) => m.pattern !== origin)) {
+      hints.push(`Rule: ${matched[0].pattern}`);
+    }
+    // Issue #9: On-demand override element match count (computed only when popup opens — zero page-load overhead)
+    if (active && tab.id) {
+      try {
+        const stats = await chrome.tabs.sendMessage(tab.id, { type: "override-stats" });
+        if (stats && stats.ok && stats.totalRules > 0) {
+          hints.push(
+            `Overrides: ${stats.matchedElements} el (${stats.activeRules}/${stats.totalRules} rules)`
+          );
+        }
+      } catch {
+        // Content script not attached yet
       }
+    }
+    setRuleHint(hints.join(" · "));
+  }
 
-      function getSelector(el) {
-        if (el.id) return `#${el.id}`;
-        const parts = [];
-        while (el && el !== document.body) {
-          let part = el.tagName.toLowerCase();
-          if (el.id) { parts.unshift(`#${el.id}`); break; }
-          if (el.classList.length) part += "." + el.classList[0];
-          const parent = el.parentElement;
-          if (parent) {
-            const siblings = Array.from(parent.children).filter(c => c.tagName === el.tagName);
-            if (siblings.length > 1) part += `:nth-of-type(${siblings.indexOf(el) + 1})`;
+  toggleBtn.addEventListener("click", async () => {
+    const tab = await getActiveTab();
+    if (!tab?.url || !matcher.isHttpUrl(tab.url)) return;
+
+    const { darkSites = [] } = await chrome.storage.local.get("darkSites");
+    const updated = matcher.toggleSiteForUrl(darkSites, tab.url, selectedMode);
+    await chrome.storage.local.set({ darkSites: updated });
+    await refreshState();
+  });
+
+  async function onSelectMode(mode) {
+    setModeVisual(mode);
+    const tab = await getActiveTab();
+    if (!tab?.url || !matcher.isHttpUrl(tab.url)) return;
+    const { darkSites = [] } = await chrome.storage.local.get("darkSites");
+    const updated = matcher.setSiteModeForUrl(darkSites, tab.url, mode);
+    await chrome.storage.local.set({ darkSites: updated });
+    await refreshState();
+  }
+
+  modeDynamicBtn.addEventListener("click", () => onSelectMode("dynamic"));
+  modeInvertBtn.addEventListener("click", () => onSelectMode("invert"));
+
+  autoContrastBtn.addEventListener("click", async () => {
+    const { autoContrast = true } = await chrome.storage.local.get("autoContrast");
+    const next = !(autoContrast !== false);
+    await chrome.storage.local.set({ autoContrast: next });
+    setSwitchVisual(autoContrastBtn, next);
+  });
+
+  pickBtn.addEventListener("click", async () => {
+    const tab = await getActiveTab();
+    if (!tab?.id || !tab?.url || !matcher.isHttpUrl(tab.url)) return;
+
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          if (typeof window.__darkInverterCleanupPicker === "function") {
+            window.__darkInverterCleanupPicker();
           }
-          parts.unshift(part);
-          el = parent;
-        }
-        return parts.join(" > ");
-      }
 
-      function positionBox(target) {
-        const r = target.getBoundingClientRect();
-        box.style.display = "block";
-        box.style.top = r.top + "px";
-        box.style.left = r.left + "px";
-        box.style.width = r.width + "px";
-        box.style.height = r.height + "px";
-      }
+          const box = document.createElement("div");
+          box.id = "dark-inverter-picker-box";
+          Object.assign(box.style, {
+            position: "fixed",
+            pointerEvents: "none",
+            zIndex: "2147483646",
+            border: "2px solid #4a90d9",
+            borderRadius: "2px",
+            display: "none",
+            boxShadow: "0 0 0 99999px rgba(0,0,0,0.3)",
+          });
+          document.documentElement.appendChild(box);
 
-      const onHover = (e) => {
-        const target = document.elementFromPoint(e.clientX, e.clientY);
-        if (!target || target === box || target === label) return;
-        currentTarget = target;
-        positionBox(target);
-      };
+          const label = document.createElement("div");
+          label.id = "dark-inverter-picker-label";
+          label.textContent = "Click to select \u00b7 Esc to cancel";
+          Object.assign(label.style, {
+            position: "fixed",
+            top: "10px",
+            left: "50%",
+            transform: "translateX(-50%)",
+            background: "#000",
+            color: "#fff",
+            padding: "6px 12px",
+            borderRadius: "4px",
+            zIndex: "2147483647",
+            fontFamily: "sans-serif",
+            fontSize: "13px",
+            pointerEvents: "none",
+          });
+          document.documentElement.appendChild(label);
 
-      const onScroll = () => {
-        if (!currentTarget) return;
-        positionBox(currentTarget);
-      };
+          const prevCursor = document.body ? document.body.style.cursor : "";
+          if (document.body) document.body.style.cursor = "crosshair";
 
-      const onClick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const target = document.elementFromPoint(e.clientX, e.clientY);
-        if (!target || target === box || target === label) return;
-        const selector = getSelector(target);
-        cleanup();
-        chrome.runtime.sendMessage({ type: "picked", selector, tag: target.tagName.toLowerCase(), origin: siteOrigin });
-      };
+          let currentTarget = null;
 
-      const onKey = (e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          cleanup();
-        }
-      };
+          function cleanup() {
+            box.remove();
+            label.remove();
+            if (document.body) document.body.style.cursor = prevCursor;
+            currentTarget = null;
+            document.removeEventListener("pointerdown", blockPointer, true);
+            document.removeEventListener("mousedown", blockPointer, true);
+            document.removeEventListener("click", onClick, true);
+            document.removeEventListener("mouseover", onHover, true);
+            document.removeEventListener("keydown", onKey, true);
+            document.removeEventListener("scroll", onScroll, true);
+            delete window.__darkInverterCleanupPicker;
+          }
+          window.__darkInverterCleanupPicker = cleanup;
 
-      document.addEventListener("click", onClick, true);
-      document.addEventListener("mouseover", onHover, true);
-      document.addEventListener("keydown", onKey, true);
-      document.addEventListener("scroll", onScroll, true);
-    },
-    args: [origin]
+          function resolvePickTarget(el) {
+            if (!el || el === box || el === label) return null;
+            if (el.tagName === "DI-EMOJI" && el.parentElement) return el.parentElement;
+            return el;
+          }
+
+          function getSelector(el) {
+            if (el.id) return `#${CSS.escape(el.id)}`;
+            const parts = [];
+            while (el && el !== document.body && el !== document.documentElement) {
+              if (el.id) {
+                parts.unshift(`#${CSS.escape(el.id)}`);
+                break;
+              }
+              let part = el.tagName.toLowerCase();
+              if (el.classList.length) {
+                part += "." + CSS.escape(el.classList[0]);
+              }
+              const parent = el.parentElement;
+              if (parent) {
+                const siblings = Array.from(parent.children).filter(
+                  (c) => c.tagName === el.tagName
+                );
+                if (siblings.length > 1) {
+                  part += `:nth-of-type(${siblings.indexOf(el) + 1})`;
+                }
+              }
+              parts.unshift(part);
+              el = parent;
+            }
+            return parts.join(" > ");
+          }
+
+          function positionBox(target) {
+            const r = target.getBoundingClientRect();
+            box.style.display = "block";
+            box.style.top = r.top + "px";
+            box.style.left = r.left + "px";
+            box.style.width = r.width + "px";
+            box.style.height = r.height + "px";
+          }
+
+          const blockPointer = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          };
+
+          const onHover = (e) => {
+            const target = resolvePickTarget(document.elementFromPoint(e.clientX, e.clientY));
+            if (!target) return;
+            currentTarget = target;
+            positionBox(target);
+          };
+
+          const onScroll = () => {
+            if (!currentTarget) return;
+            positionBox(currentTarget);
+          };
+
+          const onClick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const target = resolvePickTarget(document.elementFromPoint(e.clientX, e.clientY));
+            if (!target) return;
+            const selector = getSelector(target);
+            cleanup();
+            if (selector) {
+              chrome.runtime.sendMessage({
+                type: "picked",
+                selector,
+                tag: target.tagName.toLowerCase(),
+              });
+            }
+          };
+
+          const onKey = (e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              cleanup();
+            }
+          };
+
+          document.addEventListener("pointerdown", blockPointer, true);
+          document.addEventListener("mousedown", blockPointer, true);
+          document.addEventListener("click", onClick, true);
+          document.addEventListener("mouseover", onHover, true);
+          document.addEventListener("keydown", onKey, true);
+          document.addEventListener("scroll", onScroll, true);
+        },
+      });
+      window.close();
+    } catch {
+      setRuleHint("Cannot pick elements on this page");
+    }
   });
-});
 
-document.getElementById("manage").addEventListener("click", async () => {
-  await chrome.runtime.openOptionsPage();
-});
+  manageBtn.addEventListener("click", async () => {
+    await chrome.runtime.openOptionsPage();
+  });
 
-init();
+  refreshState();
+})();

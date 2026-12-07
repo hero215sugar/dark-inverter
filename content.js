@@ -1,0 +1,751 @@
+// content.js — Top-frame coordinator switching cleanly between Dynamic CSS Engine (default) and Invert Filter mode.
+(function () {
+  "use strict";
+
+  if (window !== window.top) return;
+  if (window.__darkInverterContentLoaded) return;
+  window.__darkInverterContentLoaded = true;
+
+  const matcher = globalThis.DarkInverterMatcher;
+  const dom = globalThis.DarkInverterDom;
+  const colorEngine = globalThis.DarkInverterColor;
+  const dynamicApi = globalThis.DarkInverterDynamic;
+  if (!matcher || !dom) return;
+
+  const NON_VISUAL_TAGS = new Set([
+    "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "META", "LINK", "TITLE", "HEAD",
+    "BR", "WBR", "HR", "COL", "COLGROUP", "PARAM", "SOURCE", "TRACK", "OPTION", "OPTGROUP",
+  ]);
+
+  const SKIP_SUBTREE_TAGS = new Set([
+    ...NON_VISUAL_TAGS, "SVG", "MATH", "TEXTAREA", "CANVAS", "DI-EMOJI", "G-EMOJI",
+  ]);
+
+  const EMBEDDED_MEDIA_TAGS = new Set(["VIDEO", "IFRAME", "EMBED", "OBJECT"]);
+  const EMBEDDED_MEDIA_SELECTOR = "video, iframe, embed, object";
+
+  let currentMode = "off"; // "off" | "dynamic" | "invert"
+  let currentOverrides = [];
+  let autoContrastEnabled = true;
+  let lastUrl = location.href;
+
+  // Invert-mode state
+  let observer = null;
+  let bodyWaitObserver = null;
+  let flushScheduled = false;
+  let scanDepth = 0;
+  const managedTextNodes = new Map();
+  const pendingRoots = new Set();
+  const observedShadowRoots = new Set();
+
+  // Dynamic-mode state
+  let dynamicObserver = null;
+  let dynamicRefreshTimer = null;
+  let dynamicStylesDirty = false;
+  const dynamicPendingRoots = new Set();
+  const dynamicEngine =
+    colorEngine && dynamicApi
+      ? dynamicApi.createDynamicEngine({
+          doc: document,
+          colorEngine,
+          domProcessor: dom,
+          getComputedStyleFn: (el) => getComputedStyle(el),
+          fetchCss: (url) =>
+            new Promise((resolve) => {
+              try {
+                chrome.runtime.sendMessage({ type: "fetch-css", url }, (res) => {
+                  if (chrome.runtime.lastError) resolve({ ok: false });
+                  else resolve(res || { ok: false });
+                });
+              } catch {
+                resolve({ ok: false });
+              }
+            }),
+        })
+      : null;
+
+  function clearPreloadShield() {
+    document.documentElement.removeAttribute("data-dark-inverter-preload");
+  }
+
+  function getComputedDisplay(el) {
+    try {
+      return getComputedStyle(el).display;
+    } catch {
+      return "";
+    }
+  }
+
+  function getShadowRoot(el) {
+    try {
+      if (
+        typeof chrome !== "undefined" &&
+        chrome.dom &&
+        typeof chrome.dom.openOrClosedShadowRoot === "function"
+      ) {
+        return chrome.dom.openOrClosedShadowRoot(el);
+      }
+    } catch {
+      // Fall back to open shadowRoot
+    }
+    return el.shadowRoot || null;
+  }
+
+  function injectShadowStyle(shadowRoot) {
+    if (!shadowRoot) return;
+    if (shadowRoot.querySelector('style[data-dark-inverter-shadow="1"]')) return;
+    const style = document.createElement("style");
+    style.setAttribute("data-dark-inverter-shadow", "1");
+    style.textContent = dom.buildShadowStyleCSS();
+    shadowRoot.appendChild(style);
+  }
+
+  function removeShadowStyle(shadowRoot) {
+    if (!shadowRoot) return;
+    shadowRoot.querySelectorAll('style[data-dark-inverter-shadow="1"]').forEach((s) => s.remove());
+    shadowRoot.querySelectorAll("[data-dark-inverter-bg]").forEach((el) => {
+      el.removeAttribute("data-dark-inverter-bg");
+    });
+  }
+
+  function observeRoot(root) {
+    if (!observer || !root) return;
+    observer.observe(root, { childList: true, subtree: true, characterData: true });
+  }
+
+  function getParentCrossingShadow(node) {
+    if (node.parentElement) return node.parentElement;
+    if (typeof node.getRootNode === "function") {
+      const root = node.getRootNode();
+      if (root && root.host) return root.host;
+    }
+    return null;
+  }
+
+  function collectBgAncestorsOfMedia(el, outSet) {
+    let cur = getParentCrossingShadow(el);
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (cur.hasAttribute("data-dark-inverter-bg")) {
+        outSet.add(cur);
+      }
+      cur = getParentCrossingShadow(cur);
+    }
+  }
+
+  function scanSubtree(root) {
+    if (currentMode !== "invert" || !root) return;
+    if (root.nodeType === Node.ELEMENT_NODE && SKIP_SUBTREE_TAGS.has(root.tagName)) return;
+
+    const isTopLevel = scanDepth === 0;
+    const hadPending = isTopLevel && observer ? observer.takeRecords() : [];
+    scanDepth++;
+
+    try {
+      const elementsToMarkBg = [];
+      const elementsToUnmarkBg = new Set();
+      const textNodesToWrap = [];
+      const shadowRootsFound = [];
+
+      const visitElement = (el) => {
+        if (NON_VISUAL_TAGS.has(el.tagName)) return;
+        if (EMBEDDED_MEDIA_TAGS.has(el.tagName)) {
+          collectBgAncestorsOfMedia(el, elementsToUnmarkBg);
+        }
+        const sr = getShadowRoot(el);
+        if (sr) shadowRootsFound.push(sr);
+
+        if (el.tagName !== "HTML" && el.tagName !== "BODY") {
+          let bg = "";
+          try {
+            bg = getComputedStyle(el).backgroundImage;
+          } catch {
+            bg = "";
+          }
+          if (dom.shouldMarkBackgroundElement(el, bg)) {
+            if (!el.hasAttribute("data-dark-inverter-bg")) elementsToMarkBg.push(el);
+          } else if (el.hasAttribute("data-dark-inverter-bg")) {
+            elementsToUnmarkBg.add(el);
+          }
+        }
+      };
+
+      const visitText = (textNode) => {
+        if (managedTextNodes.has(textNode) || dom.isCompanionTextNode(textNode)) return;
+        if (!dom.containsColorEmoji(textNode.data)) return;
+        const parent = textNode.parentElement;
+        if (dom.shouldSkipEmojiParent(parent, getComputedDisplay)) return;
+        textNodesToWrap.push(textNode);
+      };
+
+      if (root.nodeType === Node.ELEMENT_NODE) visitElement(root);
+      else if (root.nodeType === Node.TEXT_NODE) visitText(root);
+
+      if (root.nodeType === Node.ELEMENT_NODE || root.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+        const walker = document.createTreeWalker(
+          root,
+          NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+          {
+            acceptNode(node) {
+              if (node.nodeType === Node.ELEMENT_NODE && SKIP_SUBTREE_TAGS.has(node.tagName)) {
+                return NodeFilter.FILTER_REJECT;
+              }
+              return NodeFilter.FILTER_ACCEPT;
+            },
+          }
+        );
+        let current;
+        while ((current = walker.nextNode()) !== null) {
+          if (current.nodeType === Node.ELEMENT_NODE) visitElement(current);
+          else if (current.nodeType === Node.TEXT_NODE) visitText(current);
+        }
+      }
+
+      for (const el of elementsToUnmarkBg) el.removeAttribute("data-dark-inverter-bg");
+      for (const el of elementsToMarkBg) {
+        if (!elementsToUnmarkBg.has(el)) el.setAttribute("data-dark-inverter-bg", "1");
+      }
+      for (const tn of textNodesToWrap) {
+        const parent = tn.parentElement;
+        if (
+          !parent ||
+          (typeof parent.closest === "function" &&
+            parent.closest(dom.SKIP_EMOJI_ANCESTOR_SELECTOR))
+        ) {
+          continue;
+        }
+        dom.wrapEmojisInTextNode(tn, managedTextNodes, document);
+      }
+
+      if (observer) observer.takeRecords();
+
+      for (const sr of shadowRootsFound) {
+        const host = sr.host;
+        if (host && sr.querySelector(EMBEDDED_MEDIA_SELECTOR)) {
+          if (host.hasAttribute("data-dark-inverter-bg")) {
+            host.removeAttribute("data-dark-inverter-bg");
+          }
+          const hostAncestors = new Set();
+          collectBgAncestorsOfMedia(host, hostAncestors);
+          for (const anc of hostAncestors) anc.removeAttribute("data-dark-inverter-bg");
+        }
+
+        const hostInsideCounterInverted =
+          host &&
+          typeof host.closest === "function" &&
+          host.closest(dom.COUNTER_INVERTED_ANCESTOR_SELECTOR);
+
+        if (!hostInsideCounterInverted) {
+          injectShadowStyle(sr);
+          if (!observedShadowRoots.has(sr)) {
+            observedShadowRoots.add(sr);
+            observeRoot(sr);
+          }
+          if (observer) observer.takeRecords();
+          scanSubtree(sr);
+        } else {
+          removeShadowStyle(sr);
+          if (observer) observer.takeRecords();
+        }
+      }
+    } finally {
+      scanDepth--;
+    }
+
+    if (isTopLevel && hadPending.length) {
+      handleMutations(hadPending);
+    }
+  }
+
+  function clearOverrides() {
+    document.querySelectorAll("[data-dark-inverter-override]").forEach((el) => {
+      el.removeAttribute("data-dark-inverter-override");
+    });
+  }
+
+  function applyOverrides() {
+    clearOverrides();
+    if (currentMode === "off" || !Array.isArray(currentOverrides) || currentOverrides.length === 0) {
+      return;
+    }
+    for (const o of currentOverrides) {
+      if (!o || !o.enabled || typeof o.selector !== "string") continue;
+      try {
+        document.querySelectorAll(o.selector).forEach((el) => {
+          if (currentMode === "dynamic") {
+            el.setAttribute("data-dark-inverter-override", "none");
+            return;
+          }
+          const tag = el.tagName.toUpperCase();
+          const isAutoCounterInverted =
+            dom.COUNTER_INVERTED_TAGS.has(tag) ||
+            tag === "G-EMOJI" ||
+            el.hasAttribute("data-dark-inverter-bg") ||
+            (typeof el.matches === "function" && el.matches(dom.VIDEO_PLAYER_SELECTOR));
+          el.setAttribute("data-dark-inverter-override", isAutoCounterInverted ? "none" : "invert");
+        });
+      } catch {
+        // Ignore invalid CSS selector
+      }
+    }
+  }
+
+  function deduplicatePendingRoots(roots) {
+    if (roots.length <= 1) return roots;
+    const rootSet = new Set(roots);
+    return roots.filter((node) => {
+      let cur = node.parentNode;
+      while (cur) {
+        if (rootSet.has(cur)) return false;
+        cur = cur.parentNode;
+      }
+      return true;
+    });
+  }
+
+  function scheduleFlush() {
+    if (flushScheduled) return;
+    flushScheduled = true;
+    const run = () => {
+      flushScheduled = false;
+      if (currentMode !== "invert") {
+        pendingRoots.clear();
+        return;
+      }
+      const roots = deduplicatePendingRoots(Array.from(pendingRoots));
+      pendingRoots.clear();
+      for (const root of roots) {
+        if (root.isConnected || root.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+          scanSubtree(root);
+        }
+      }
+      if (currentOverrides.length > 0) applyOverrides();
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else setTimeout(run, 16);
+  }
+
+  function sweepDisconnectedNodes() {
+    if (managedTextNodes.size > 0) {
+      for (const tn of Array.from(managedTextNodes.keys())) {
+        if (!tn.isConnected) dom.cleanupOrphanedCompanions(tn, managedTextNodes);
+      }
+    }
+    if (observedShadowRoots.size > 0) {
+      for (const sr of Array.from(observedShadowRoots)) {
+        if (!sr.host || !sr.host.isConnected) observedShadowRoots.delete(sr);
+      }
+    }
+  }
+
+  function handleMutations(mutations) {
+    if (currentMode !== "invert") return;
+
+    let needsRescan = false;
+    let hadRemovedElement = false;
+    const bgAncestorsToClear = new Set();
+
+    for (const m of mutations) {
+      if (m.type === "characterData") {
+        if (managedTextNodes.has(m.target)) {
+          dom.handleManagedTextMutation(m.target, managedTextNodes, document);
+        } else if (m.target.nodeType === Node.TEXT_NODE && !dom.isCompanionTextNode(m.target)) {
+          pendingRoots.add(m.target);
+          needsRescan = true;
+        }
+      } else if (m.type === "childList") {
+        for (const removed of m.removedNodes) {
+          if (removed.nodeType === Node.TEXT_NODE) {
+            dom.cleanupOrphanedCompanions(removed, managedTextNodes);
+          } else if (removed.nodeType === Node.ELEMENT_NODE) {
+            hadRemovedElement = true;
+          }
+        }
+        for (const added of m.addedNodes) {
+          if (added.nodeType === Node.ELEMENT_NODE) {
+            if (added.tagName === "DI-EMOJI") continue;
+            if (EMBEDDED_MEDIA_TAGS.has(added.tagName)) {
+              collectBgAncestorsOfMedia(added, bgAncestorsToClear);
+            }
+            pendingRoots.add(added);
+            needsRescan = true;
+          } else if (added.nodeType === Node.TEXT_NODE && !dom.isCompanionTextNode(added)) {
+            pendingRoots.add(added);
+            needsRescan = true;
+          }
+        }
+      }
+    }
+
+    for (const anc of bgAncestorsToClear) anc.removeAttribute("data-dark-inverter-bg");
+    if (hadRemovedElement) sweepDisconnectedNodes();
+    if (observer) observer.takeRecords();
+    if (needsRescan) scheduleFlush();
+  }
+
+  function startInvertObserver() {
+    if (observer || !document.body) return;
+    observer = new MutationObserver(handleMutations);
+    observeRoot(document.body);
+  }
+
+  function stopAllObservers() {
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    if (bodyWaitObserver) {
+      bodyWaitObserver.disconnect();
+      bodyWaitObserver = null;
+    }
+    if (dynamicObserver) {
+      dynamicObserver.disconnect();
+      dynamicObserver = null;
+    }
+    if (dynamicRefreshTimer) {
+      clearTimeout(dynamicRefreshTimer);
+      dynamicRefreshTimer = null;
+    }
+    dynamicStylesDirty = false;
+    dynamicPendingRoots.clear();
+    pendingRoots.clear();
+  }
+
+  function updateInvertSourceTheme() {
+    if (currentMode !== "invert" || !document.body) return;
+    const htmlEl = document.documentElement;
+    const prevInvert = htmlEl.getAttribute("data-dark-inverter");
+    const prevSource = htmlEl.getAttribute("data-dark-inverter-source");
+    // Temporarily suspend our own Invert attributes synchronously to measure true native page styles
+    if (prevInvert !== null) htmlEl.removeAttribute("data-dark-inverter");
+    if (prevSource !== null) htmlEl.removeAttribute("data-dark-inverter-source");
+    let isDarkSource = false;
+    try {
+      const bodyStyle = getComputedStyle(document.body);
+      const htmlStyle = getComputedStyle(htmlEl);
+      const effectiveBg =
+        bodyStyle.backgroundColor && bodyStyle.backgroundColor !== "rgba(0, 0, 0, 0)"
+          ? bodyStyle.backgroundColor
+          : htmlStyle.backgroundColor;
+      const textColors = [bodyStyle.color];
+      const contentEl = document.querySelector("main, article, #content, .mw-body, ytd-app");
+      if (contentEl && contentEl !== document.body) {
+        textColors.push(getComputedStyle(contentEl).color);
+      }
+      isDarkSource = dom.detectDarkSourceTheme({ bodyBg: effectiveBg, textColors });
+    } catch {
+      isDarkSource = false;
+    } finally {
+      if (prevInvert !== null) htmlEl.setAttribute("data-dark-inverter", prevInvert);
+      if (isDarkSource) htmlEl.setAttribute("data-dark-inverter-source", "dark");
+      else htmlEl.removeAttribute("data-dark-inverter-source");
+    }
+  }
+
+  function disableInvertMode() {
+    document.documentElement.removeAttribute("data-dark-inverter");
+    document.documentElement.removeAttribute("data-dark-inverter-source");
+    stopAllObservers();
+    dom.restoreAllManagedTextNodes(managedTextNodes);
+    clearOverrides();
+    document.querySelectorAll("[data-dark-inverter-bg]").forEach((el) => {
+      el.removeAttribute("data-dark-inverter-bg");
+    });
+    for (const sr of observedShadowRoots) removeShadowStyle(sr);
+    observedShadowRoots.clear();
+  }
+
+  function onDynamicFocusIn(e) {
+    if (currentMode !== "dynamic" || !dynamicEngine || !autoContrastEnabled) return;
+    const el = e.target;
+    if (!el || el.nodeType !== 1) return;
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable) {
+      dynamicEngine.runAutoContrast(el);
+    }
+  }
+
+  function disableDynamicMode() {
+    stopAllObservers();
+    if (typeof document.removeEventListener === "function") {
+      document.removeEventListener("focusin", onDynamicFocusIn, true);
+    }
+    clearOverrides();
+    if (dynamicEngine) dynamicEngine.disable();
+  }
+
+  function scanDynamicShadowRoots(root) {
+    if (currentMode !== "dynamic" || !dynamicEngine || !root) return;
+    if (root.nodeType === Node.ELEMENT_NODE) {
+      const ownSr = getShadowRoot(root);
+      if (ownSr) dynamicEngine.processShadowRoot(ownSr);
+    }
+    const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
+    for (const el of all) {
+      const sr = getShadowRoot(el);
+      if (sr) dynamicEngine.processShadowRoot(sr);
+    }
+  }
+
+  function scheduleDynamicRefresh() {
+    if (dynamicRefreshTimer || currentMode !== "dynamic" || !dynamicEngine) return;
+    dynamicRefreshTimer = setTimeout(() => {
+      dynamicRefreshTimer = null;
+      if (currentMode !== "dynamic" || !dynamicEngine) {
+        dynamicPendingRoots.clear();
+        dynamicStylesDirty = false;
+        return;
+      }
+      const rescanStylesheets = dynamicStylesDirty;
+      dynamicStylesDirty = false;
+      const roots = deduplicatePendingRoots(Array.from(dynamicPendingRoots)).filter(
+        (r) => r.isConnected
+      );
+      dynamicPendingRoots.clear();
+
+      if (currentOverrides.length > 0) applyOverrides();
+      dynamicEngine
+        .refresh({
+          autoContrast: autoContrastEnabled,
+          rescanStylesheets,
+          roots: roots.length > 0 ? roots : undefined,
+        })
+        .then(() => {
+          if (currentMode !== "dynamic") return;
+          for (const r of roots) {
+            if (r.isConnected) scanDynamicShadowRoots(r);
+          }
+        });
+    }, 120);
+  }
+
+  function startDynamicObserver() {
+    if (dynamicObserver || !document.documentElement) return;
+    dynamicObserver = new MutationObserver((mutations) => {
+      if (currentMode !== "dynamic") return;
+      let dirty = false;
+      for (const m of mutations) {
+        if (m.type === "childList") {
+          for (const added of m.addedNodes) {
+            if (added.nodeType !== Node.ELEMENT_NODE) continue;
+            if (
+              added.hasAttribute("data-dark-inverter-dynamic") ||
+              added.hasAttribute("data-dark-inverter-dynamic-base")
+            ) {
+              continue;
+            }
+            if (added.tagName === "STYLE" || added.tagName === "LINK") {
+              dynamicStylesDirty = true;
+              dirty = true;
+            } else {
+              dynamicPendingRoots.add(added);
+              dirty = true;
+            }
+          }
+        }
+      }
+      if (dirty) scheduleDynamicRefresh();
+    });
+    dynamicObserver.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  async function enableDynamicMode() {
+    if (!dynamicEngine) {
+      // Fallback to Invert if dynamic engine scripts aren't present
+      enableInvertMode();
+      return;
+    }
+    applyOverrides();
+    await dynamicEngine.enable({ autoContrast: autoContrastEnabled });
+    if (currentMode !== "dynamic") return;
+    if (document.body) {
+      scanDynamicShadowRoots(document.body);
+      clearPreloadShield();
+    }
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("focusin", onDynamicFocusIn, true);
+    }
+    startDynamicObserver();
+  }
+
+  function enableInvertMode() {
+    clearPreloadShield();
+    document.documentElement.setAttribute("data-dark-inverter", "on");
+    if (document.body) {
+      updateInvertSourceTheme();
+      scanSubtree(document.body);
+      applyOverrides();
+      startInvertObserver();
+      return;
+    }
+    if (!bodyWaitObserver) {
+      bodyWaitObserver = new MutationObserver(() => {
+        if (document.body) {
+          bodyWaitObserver.disconnect();
+          bodyWaitObserver = null;
+          if (currentMode === "invert") {
+            updateInvertSourceTheme();
+            scanSubtree(document.body);
+            applyOverrides();
+            startInvertObserver();
+          }
+        }
+      });
+      bodyWaitObserver.observe(document.documentElement, { childList: true });
+    }
+  }
+
+  async function applyMode(nextMode, overrides, autoContrast) {
+    currentOverrides = Array.isArray(overrides) ? overrides : [];
+    autoContrastEnabled = autoContrast !== false;
+
+    const targetMode = nextMode === "invert" ? "invert" : nextMode === "dynamic" ? "dynamic" : "off";
+
+    if (targetMode === "off") {
+      clearPreloadShield();
+      if (currentMode === "invert") disableInvertMode();
+      else if (currentMode === "dynamic") disableDynamicMode();
+      currentMode = "off";
+      return;
+    }
+
+    if (currentMode !== targetMode) {
+      if (currentMode === "invert") disableInvertMode();
+      else if (currentMode === "dynamic") disableDynamicMode();
+      currentMode = targetMode;
+
+      if (targetMode === "dynamic") {
+        await enableDynamicMode();
+      } else {
+        enableInvertMode();
+      }
+      return;
+    }
+
+    // Same mode active — refresh overrides / autoContrast
+    if (currentMode === "dynamic" && dynamicEngine) {
+      applyOverrides();
+      await dynamicEngine.refresh({ autoContrast: autoContrastEnabled });
+    } else if (currentMode === "invert" && document.body) {
+      applyOverrides();
+    }
+  }
+
+  function collectMatchingOverrides(overridesObj, href, origin) {
+    if (!overridesObj || typeof overridesObj !== "object" || Array.isArray(overridesObj)) {
+      return [];
+    }
+    const collected = [];
+    const seen = new Set();
+    for (const [key, list] of Object.entries(overridesObj)) {
+      if (!Array.isArray(list)) continue;
+      if (key !== origin && !matcher.matchesSitePattern(key, href)) continue;
+      for (const item of list) {
+        if (!item || typeof item.selector !== "string") continue;
+        if (seen.has(item.selector)) continue;
+        seen.add(item.selector);
+        collected.push(item);
+      }
+    }
+    return collected;
+  }
+
+  async function syncFromStorage() {
+    try {
+      const {
+        darkSites = [],
+        overrides = {},
+        autoContrast = true,
+      } = await chrome.storage.local.get(["darkSites", "overrides", "autoContrast"]);
+      const href = location.href;
+      lastUrl = href;
+      const mode = matcher.resolveSiteMode(darkSites, href);
+      const siteOverrides = collectMatchingOverrides(overrides, href, location.origin);
+      await applyMode(mode || "off", siteOverrides, autoContrast);
+    } catch {
+      clearPreloadShield();
+    }
+  }
+
+  function onPossibleUrlChange() {
+    if (location.href !== lastUrl) {
+      lastUrl = location.href;
+      syncFromStorage();
+    }
+  }
+
+  window.addEventListener("popstate", onPossibleUrlChange);
+  window.addEventListener("hashchange", onPossibleUrlChange);
+
+  if (document.readyState === "loading") {
+    document.addEventListener(
+      "DOMContentLoaded",
+      () => {
+        if (currentMode === "invert" && document.body) {
+          updateInvertSourceTheme();
+          scanSubtree(document.body);
+          applyOverrides();
+        } else if (currentMode === "dynamic" && dynamicEngine) {
+          applyOverrides();
+          dynamicEngine
+            .refresh({ autoContrast: autoContrastEnabled, redetectTheme: true })
+            .then(() => {
+              clearPreloadShield();
+              if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
+            });
+        }
+      },
+      { once: true }
+    );
+  }
+
+  window.addEventListener(
+    "load",
+    () => {
+      if (currentMode === "invert" && document.body) {
+        updateInvertSourceTheme();
+        scanSubtree(document.body);
+        applyOverrides();
+      } else if (currentMode === "dynamic" && dynamicEngine) {
+        applyOverrides();
+        dynamicEngine
+          .refresh({ autoContrast: autoContrastEnabled, redetectTheme: true })
+          .then(() => {
+            clearPreloadShield();
+            if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
+          });
+      }
+    },
+    { once: true }
+  );
+
+  function computeOverrideStats() {
+    const totalRules = Array.isArray(currentOverrides) ? currentOverrides.length : 0;
+    let activeRules = 0;
+    const matched = new Set();
+    if (Array.isArray(currentOverrides)) {
+      for (const o of currentOverrides) {
+        if (!o || !o.enabled || typeof o.selector !== "string") continue;
+        activeRules++;
+        try {
+          document.querySelectorAll(o.selector).forEach((el) => matched.add(el));
+        } catch {
+          // Ignore invalid selector
+        }
+      }
+    }
+    return { ok: true, activeRules, totalRules, matchedElements: matched.size };
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === "sync") {
+      syncFromStorage().then(() => sendResponse({ ok: true }));
+      return true;
+    }
+    if (msg?.type === "override-stats") {
+      sendResponse(computeOverrideStats());
+      return false;
+    }
+  });
+
+  syncFromStorage();
+})();
