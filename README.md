@@ -1,5 +1,5 @@
-[![stable](https://img.shields.io/github/v/release/lnguyenhoang42/dark-inverter?label=stable)](https://github.com/lnguyenhoang42/dark-inverter/releases/latest)
-[![pre-release](https://img.shields.io/github/v/release/lnguyenhoang42/dark-inverter?include_prereleases&label=pre-release)](https://github.com/lnguyenhoang42/dark-inverter/releases)   
+[![stable](https://img.shields.io/github/v/release/lnguyenhoang42/dark-inverter?filter=!*-*&label=stable)](https://github.com/lnguyenhoang42/dark-inverter/releases/latest)
+[![pre-release](https://img.shields.io/github/v/release/lnguyenhoang42/dark-inverter?include_prereleases&filter=!2-*&label=pre-release)](https://github.com/lnguyenhoang42/dark-inverter/releases)
 # dark-inverter
 
 > [!WARNING]
