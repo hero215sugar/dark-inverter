@@ -125,13 +125,15 @@
     const rules = [];
     if (fixes.invert && fixes.invert.length > 0) {
       rules.push(
-        `html[data-dark-inverter-dynamic="dark"] :is(${fixes.invert.join(", ")}) { filter: invert(100%) hue-rotate(180deg) !important; }`
+        `html[data-dark-inverter-dynamic="dark"] :where(${fixes.invert.join(", ")}):not([data-dark-inverter-override="none"]) { filter: invert(100%) hue-rotate(180deg) !important; }`
       );
     }
     if (fixes.noCounterInvert && fixes.noCounterInvert.length > 0) {
-      // Beats dark-mode.css counter-inversion (its :where() list adds no specificity)
+      // Beats dark-mode.css counter-inversion (also covers sprite <img>/[data-dark-inverter-bg] children)
+      // while yielding to explicit user element overrides ([data-dark-inverter-override="invert"]).
+      const list = fixes.noCounterInvert.join(", ");
       rules.push(
-        `html[data-dark-inverter="on"]:root body :is(${fixes.noCounterInvert.join(", ")}) { filter: none !important; }`
+        `html[data-dark-inverter="on"]:root body :where(${list}):not([data-dark-inverter-override]), html[data-dark-inverter="on"]:root body :where(${list}) :where(img, [data-dark-inverter-bg]):not([data-dark-inverter-override]) { filter: none !important; }`
       );
     }
     return rules.join("\n");

@@ -19,20 +19,25 @@
   const doc = document;
   const dispatch = EventTarget.prototype.dispatchEvent;
   const EventCtor = Event;
+  const scheduleTimeout = setTimeout;
   const defer = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => Promise.resolve().then(fn);
 
   let sheetsQueued = false;
   function notifySheets() {
     if (sheetsQueued) return;
     sheetsQueued = true;
-    setTimeout(() => {
+    try {
+      scheduleTimeout(() => {
+        sheetsQueued = false;
+        try {
+          dispatch.call(doc, new EventCtor(SHEETS_EVENT));
+        } catch {
+          // Ignore
+        }
+      }, 30);
+    } catch {
       sheetsQueued = false;
-      try {
-        dispatch.call(doc, new EventCtor(SHEETS_EVENT));
-      } catch {
-        // Ignore
-      }
-    }, 30);
+    }
   }
 
   function notifyShadow(host) {
@@ -46,7 +51,7 @@
     });
   }
 
-  /** Wraps a method with a Proxy (keeps name, length and native toString) that notifies after it ran. */
+  /** Wraps a method with a Proxy (keeps name and length) that notifies after it ran. */
   function wrapMethod(proto, name, after) {
     try {
       const desc = Object.getOwnPropertyDescriptor(proto, name);
@@ -69,22 +74,74 @@
     }
   }
 
-  function wrapSetter(proto, name, after) {
+  const ARRAY_MUTATORS = new Set(["push", "unshift", "splice", "pop", "shift", "reverse", "sort", "copyWithin", "fill"]);
+  const observedArrays = new WeakMap();
+
+  function observeAdoptedArray(arr, owner, after) {
+    if (!arr || (typeof arr !== "object" && typeof arr !== "function")) return arr;
+    let proxy = observedArrays.get(arr);
+    if (proxy) return proxy;
     try {
-      const desc = Object.getOwnPropertyDescriptor(proto, name);
-      if (!desc || typeof desc.set !== "function") return;
-      const wrappedSet = new Proxy(desc.set, {
-        apply(target, thisArg, args) {
-          const result = Reflect.apply(target, thisArg, args);
+      proxy = new Proxy(arr, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, target);
+          if (typeof val === "function" && ARRAY_MUTATORS.has(prop)) {
+            return function (...args) {
+              const out = Reflect.apply(val, target, args);
+              try {
+                after(owner);
+              } catch {
+                // Ignore
+              }
+              return out;
+            };
+          }
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+        set(target, prop, value) {
+          const ok = Reflect.set(target, prop, value, target);
           try {
-            after(thisArg);
+            after(owner);
           } catch {
             // Ignore
           }
-          return result;
+          return ok;
         },
       });
-      Object.defineProperty(proto, name, { ...desc, set: wrappedSet });
+      observedArrays.set(arr, proxy);
+      return proxy;
+    } catch {
+      return arr;
+    }
+  }
+
+  function wrapAdoptedProperty(proto, after) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(proto, "adoptedStyleSheets");
+      if (!desc) return;
+      const nextDesc = { ...desc };
+      if (typeof desc.set === "function") {
+        nextDesc.set = new Proxy(desc.set, {
+          apply(target, thisArg, args) {
+            const result = Reflect.apply(target, thisArg, args);
+            try {
+              after(thisArg);
+            } catch {
+              // Ignore
+            }
+            return result;
+          },
+        });
+      }
+      if (typeof desc.get === "function") {
+        nextDesc.get = new Proxy(desc.get, {
+          apply(target, thisArg, args) {
+            const arr = Reflect.apply(target, thisArg, args);
+            return observeAdoptedArray(arr, thisArg, after);
+          },
+        });
+      }
+      Object.defineProperty(proto, "adoptedStyleSheets", nextDesc);
     } catch {
       // Leave the original in place
     }
@@ -99,13 +156,29 @@
     for (const name of ["insertRule", "deleteRule", "addRule", "removeRule", "replaceSync"]) {
       wrapMethod(proto, name, notifySheets);
     }
-    // replace() is async: notify once the new rules are in
+    // replace() is async: notify once the new rules are in (never leak rejections into page)
     wrapMethod(proto, "replace", (sheet, result) => {
       notifySheets();
-      if (result && typeof result.then === "function") result.then(notifySheets, () => {});
+      if (result && typeof result.then === "function") {
+        result.then(
+          () => {
+            try {
+              notifySheets();
+            } catch {
+              // Ignore
+            }
+          },
+          () => {}
+        );
+      }
     });
   }
 
-  if (typeof Document === "function") wrapSetter(Document.prototype, "adoptedStyleSheets", notifySheets);
-  if (typeof ShadowRoot === "function") wrapSetter(ShadowRoot.prototype, "adoptedStyleSheets", notifySheets);
+  if (typeof Document === "function") wrapAdoptedProperty(Document.prototype, notifySheets);
+  if (typeof ShadowRoot === "function") {
+    wrapAdoptedProperty(ShadowRoot.prototype, (sr) => {
+      notifySheets();
+      if (sr && sr.host) notifyShadow(sr.host);
+    });
+  }
 })();

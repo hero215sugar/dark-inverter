@@ -107,10 +107,18 @@
 
   function readDeclaredTheme(el) {
     if (!el || el.nodeType !== 1) return null;
-    if (el.tagName === "HTML" && el.hasAttribute("dark")) return "dark";
+    if (el.tagName && el.tagName.toUpperCase() === "HTML" && el.hasAttribute("dark")) {
+      const dv = (el.getAttribute("dark") || "").trim().toLowerCase();
+      if (dv !== "false" && dv !== "0" && dv !== "off") return "dark";
+    }
     for (const attr of THEME_ATTRS) {
       const v = (el.getAttribute(attr) || "").trim().toLowerCase();
       if (!v) continue;
+      if (attr === "data-color-scheme") {
+        const parsed = parseColorSchemeValue(v);
+        if (parsed) return parsed;
+        continue;
+      }
       if (v === "dark" || v.startsWith("dark") || v.endsWith("-dark") || v === "night") return "dark";
       if (v === "light" || v.startsWith("light") || v.endsWith("-light") || v === "day") return "light";
     }
@@ -168,19 +176,23 @@
       }
     }
 
-    for (const el of [html, body]) {
-      const declared = readDeclaredTheme(el);
-      if (declared) return { dark: declared === "dark", decided: true, reason: `declared:${declared}` };
-    }
+    const htmlDeclared = readDeclaredTheme(html);
+    const bodyDeclared = readDeclaredTheme(body);
+    // Let explicit dark on <body> override stale light on <html> (common SSR pattern)
+    const declared = bodyDeclared === "dark" ? "dark" : htmlDeclared || bodyDeclared;
+    if (declared) return { dark: declared === "dark", decided: true, reason: `declared:${declared}` };
 
-    const meta = d.querySelector('meta[name="color-scheme"]');
+    const meta = d.querySelector('meta[name="color-scheme" i]') || d.querySelector('meta[name="color-scheme"]');
     const metaScheme = meta ? parseColorSchemeValue(meta.getAttribute("content")) : null;
     if (metaScheme === "dark") return { dark: true, decided: true, reason: "meta-color-scheme" };
 
+    let rawRootScheme = "";
     let rootScheme = null;
     try {
-      rootScheme = parseColorSchemeValue(cs(html).colorScheme);
+      rawRootScheme = String(cs(html).colorScheme || "").toLowerCase();
+      rootScheme = parseColorSchemeValue(rawRootScheme);
     } catch {
+      rawRootScheme = "";
       rootScheme = null;
     }
     if (rootScheme === "dark") return { dark: true, decided: true, reason: "computed-color-scheme" };
@@ -190,17 +202,39 @@
     }
 
     const lumOf = (c) => relativeLuminance(c.r, c.g, c.b);
-    const opaqueBg = (el) => {
+    const osDark = Boolean(
+      win && typeof win.matchMedia === "function" && win.matchMedia("(prefers-color-scheme: dark)").matches
+    );
+    const uaDarkCanvas = rawRootScheme.split(/[\s,]+/).includes("dark") && osDark;
+    const defaultCanvas = uaDarkCanvas ? { r: 18, g: 18, b: 18, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+
+    const compositeOverCanvas = (fg, bg) => {
+      const a = fg.a ?? 1;
+      return {
+        r: Math.round(fg.r * a + bg.r * (1 - a)),
+        g: Math.round(fg.g * a + bg.g * (1 - a)),
+        b: Math.round(fg.b * a + bg.b * (1 - a)),
+        a: 1,
+      };
+    };
+    const solidBg = (el) => {
       try {
         const c = parseColor(cs(el).backgroundColor);
-        return c && c.a >= 0.9 ? c : null;
+        return c && c.a >= 0.75 ? c : null;
       } catch {
         return null;
       }
     };
-    const rootBg = opaqueBg(body) || opaqueBg(html) || null;
-    // With no painted background the canvas is white, unless the root's color-scheme is dark-only
-    const canvas = rootBg || (rootScheme === "dark" ? { r: 18, g: 18, b: 18, a: 1 } : { r: 255, g: 255, b: 255, a: 1 });
+    const rootBgRaw = solidBg(body) || solidBg(html) || null;
+    const canvas = rootBgRaw
+      ? (rootBgRaw.a >= 0.99 ? rootBgRaw : compositeOverCanvas(rootBgRaw, defaultCanvas))
+      : defaultCanvas;
+
+    const w = (win && win.innerWidth) || html.clientWidth || 0;
+    const h = (win && win.innerHeight) || html.clientHeight || 0;
+    if (!rootBgRaw && (w <= 0 || h <= 0)) {
+      return { dark: false, decided: false, reason: "no-viewport" };
+    }
 
     let darkVotes = 0;
     let lightVotes = 0;
@@ -210,24 +244,40 @@
     };
     vote(lumOf(canvas), 2);
 
-    const w = (win && win.innerWidth) || html.clientWidth || 0;
-    const h = (win && win.innerHeight) || html.clientHeight || 0;
+    const deepElementAt = (x, y) => {
+      let el = d.elementFromPoint(x, y);
+      let depth = 0;
+      while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === "function" && depth++ < 6) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+      }
+      return el;
+    };
+
     let samples = 0;
     if (w > 0 && h > 0 && typeof d.elementFromPoint === "function") {
       for (let i = 0; i < SAMPLE_GRID; i++) {
         for (let j = 0; j < SAMPLE_GRID; j++) {
           let el = null;
           try {
-            el = d.elementFromPoint(((i + 0.5) / SAMPLE_GRID) * w, ((j + 0.5) / SAMPLE_GRID) * h);
+            el = deepElementAt(((i + 0.5) / SAMPLE_GRID) * w, ((j + 0.5) / SAMPLE_GRID) * h);
           } catch {
             el = null;
           }
           if (!el) continue;
-          if (MEDIA_TAGS.has(el.tagName)) el = el.parentElement;
+          if (el.tagName && MEDIA_TAGS.has(el.tagName.toUpperCase())) el = el.parentElement;
           let bg = null;
-          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-            bg = opaqueBg(cur);
-            if (bg) break;
+          for (
+            let cur = el;
+            cur && cur.nodeType === 1;
+            cur = cur.parentElement || (typeof cur.getRootNode === "function" ? cur.getRootNode().host : null)
+          ) {
+            const c = solidBg(cur);
+            if (c) {
+              bg = c.a >= 0.99 ? c : compositeOverCanvas(c, canvas);
+              break;
+            }
           }
           vote(lumOf(bg || canvas), 1);
           samples++;
@@ -270,7 +320,7 @@
 
   function shouldSkipEmojiParent(parentEl, getDisplayFn) {
     if (!parentEl || parentEl.nodeType !== 1) return true;
-    if (SKIP_EMOJI_TAGS.has(parentEl.tagName)) return true;
+    if (SKIP_EMOJI_TAGS.has(parentEl.tagName.toUpperCase())) return true;
     if (parentEl.isContentEditable) return true;
     if (typeof parentEl.closest === "function" && parentEl.closest(SKIP_EMOJI_ANCESTOR_SELECTOR)) {
       return true;
@@ -377,7 +427,7 @@
   function shouldMarkBackgroundElement(el, bgValue) {
     if (!el || el.nodeType !== 1) return false;
     if (!hasRealBackgroundUrl(bgValue)) return false;
-    if (BG_EXCLUDED_TAGS.has(el.tagName)) return false;
+    if (BG_EXCLUDED_TAGS.has(el.tagName.toUpperCase())) return false;
     if (
       el.parentElement &&
       typeof el.parentElement.closest === "function" &&
@@ -406,30 +456,30 @@
       "  color-scheme: normal !important;",
       "}",
       // Top-layer modal dialogs / popovers inside shadow roots escape the root filter (see dark-mode.css)
-      ':host-context([data-dark-inverter="on"]) :is(dialog:modal, :popover-open) {',
+      ':host-context([data-dark-inverter="on"]) :where(dialog:modal, :popover-open):not(:where(img, video, iframe, canvas, embed, object, [data-dark-inverter-bg], [data-dark-inverter-override="none"])) {',
       "  filter: invert(100%) hue-rotate(180deg) !important;",
       "}",
-      `:host-context([data-dark-inverter="on"]) :where(${ancestors}) :where(${media}) {`,
+      `:host-context([data-dark-inverter="on"]) :where(${ancestors}):not([data-dark-inverter-override="none"]) :where(${media}) {`,
       "  filter: none !important;",
       "}",
       // Cancel shadow counter-inversion when the shadow host or a light-DOM ancestor is already counter-inverted
       `:host([data-dark-inverter-override="invert"]) :where(${media}),`,
-      `:host([data-dark-inverter-bg]) :where(${media}),`,
+      `:host([data-dark-inverter-bg]:not([data-dark-inverter-override="none"])) :where(${media}),`,
       `:host-context([data-dark-inverter-override="invert"]) :where(${media}),`,
-      `:host-context([data-dark-inverter-bg]) :where(${media}) {`,
+      `:host-context([data-dark-inverter-bg]:not([data-dark-inverter-override="none"])) :where(${media}) {`,
       "  filter: none !important;",
       "}",
       // Reset filters whenever an element inside shadow DOM, the shadow host, or a light-DOM player wrapper enters top-layer fullscreen
       ":host(:fullscreen),",
       ":host(:-webkit-full-screen),",
-      `:host(:fullscreen) :where(${media}),`,
-      `:host(:-webkit-full-screen) :where(${media}),`,
-      `:host-context(:fullscreen) :where(${media}),`,
-      `:host-context(:-webkit-full-screen) :where(${media}),`,
+      `:host(:fullscreen) :where(${media}, dialog:modal, :popover-open),`,
+      `:host(:-webkit-full-screen) :where(${media}, dialog:modal, :popover-open),`,
+      `:host-context(:fullscreen) :where(${media}, dialog:modal, :popover-open),`,
+      `:host-context(:-webkit-full-screen) :where(${media}, dialog:modal, :popover-open),`,
       ':host-context([data-dark-inverter="on"]) :fullscreen,',
       ':host-context([data-dark-inverter="on"]) :-webkit-full-screen,',
-      `:host-context([data-dark-inverter="on"]) :fullscreen :where(${media}),`,
-      `:host-context([data-dark-inverter="on"]) :-webkit-full-screen :where(${media}) {`,
+      `:host-context([data-dark-inverter="on"]) :fullscreen :where(${media}, dialog:modal, :popover-open),`,
+      `:host-context([data-dark-inverter="on"]) :-webkit-full-screen :where(${media}, dialog:modal, :popover-open) {`,
       "  filter: none !important;",
       "}",
     ].join("\n");

@@ -8,7 +8,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : self, function () {
   "use strict";
 
-  const NAMED_COLORS = Object.freeze({
+  const NAMED_COLORS = Object.freeze(Object.assign(Object.create(null), {
     aliceblue: [240, 248, 255], antiquewhite: [250, 235, 215], aqua: [0, 255, 255],
     aquamarine: [127, 255, 212], azure: [240, 255, 255], beige: [245, 245, 220],
     bisque: [255, 228, 196], black: [0, 0, 0], blanchedalmond: [255, 235, 205],
@@ -59,7 +59,7 @@
     turquoise: [64, 224, 208], violet: [238, 130, 238], wheat: [245, 222, 179],
     white: [255, 255, 255], whitesmoke: [245, 245, 245], yellow: [255, 255, 0],
     yellowgreen: [154, 205, 50],
-  });
+  }));
 
   const COLOR_PROP_ROLES = new Map([
     ["background-color", "bg"],
@@ -90,8 +90,8 @@
     ["border-inline-color", "border"],
     ["outline", "ring"],
     ["outline-color", "ring"],
-    ["box-shadow", "border"],
-    ["text-shadow", "border"],
+    ["box-shadow", "shadow"],
+    ["text-shadow", "shadow"],
     ["scrollbar-color", "border"],
   ]);
 
@@ -145,7 +145,8 @@
 
   function parseAlpha(str) {
     if (str === undefined || str === "") return 1;
-    const trimmed = str.trim();
+    const trimmed = str.trim().toLowerCase();
+    if (trimmed === "none") return 0;
     if (trimmed.endsWith("%")) {
       const n = parseFloat(trimmed);
       return Number.isFinite(n) ? clamp(n / 100, 0, 1) : 1;
@@ -155,7 +156,8 @@
   }
 
   function parseChannel255(str) {
-    const trimmed = str.trim();
+    const trimmed = str.trim().toLowerCase();
+    if (trimmed === "none") return 0;
     if (trimmed.endsWith("%")) {
       const n = parseFloat(trimmed);
       return Number.isFinite(n) ? clamp(Math.round((n / 100) * 255), 0, 255) : NaN;
@@ -166,11 +168,12 @@
 
   function parseHueDeg(str) {
     const trimmed = str.trim().toLowerCase();
+    if (trimmed === "none") return 0;
     const n = parseFloat(trimmed);
     if (!Number.isFinite(n)) return NaN;
     let deg = n;
-    if (trimmed.endsWith("rad")) deg = (n * 180) / Math.PI;
-    else if (trimmed.endsWith("grad")) deg = n * 0.9;
+    if (trimmed.endsWith("grad")) deg = n * 0.9;
+    else if (trimmed.endsWith("rad")) deg = (n * 180) / Math.PI;
     else if (trimmed.endsWith("turn")) deg = n * 360;
     return ((deg % 360) + 360) % 360;
   }
@@ -241,7 +244,7 @@
     const s = raw.trim().toLowerCase();
     if (!s) return null;
 
-    if (s in NAMED_COLORS) {
+    if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, s)) {
       const [r, g, b] = NAMED_COLORS[s];
       return { r, g, b, a: 1 };
     }
@@ -302,20 +305,26 @@
     if (okMatch) {
       const slashParts = okMatch[2].split("/");
       const ch = slashParts[0].trim().split(/\s+/).filter(Boolean);
-      if (ch.length < 3 || ch.some((c) => c === "none" || c === "from")) return null;
+      if (ch.length < 3 || ch.some((c) => c === "from")) return null;
       const num = (str, pctScale) => {
-        const n = parseFloat(str);
+        const t = str.trim();
+        if (t === "none") return 0;
+        const n = parseFloat(t);
         if (!Number.isFinite(n)) return NaN;
-        return str.trim().endsWith("%") ? (n / 100) * pctScale : n;
+        return t.endsWith("%") ? (n / 100) * pctScale : n;
       };
-      const L = num(ch[0], 1);
+      const rawL = num(ch[0], 1);
+      if (!Number.isFinite(rawL)) return null;
+      const L = clamp(rawL, 0, 1);
       let A;
       let B;
       if (okMatch[1] === "lab") {
         A = num(ch[1], 0.4);
         B = num(ch[2], 0.4);
       } else {
-        const C = num(ch[1], 0.4);
+        const rawC = num(ch[1], 0.4);
+        if (!Number.isFinite(rawC)) return null;
+        const C = Math.max(0, rawC);
         const H = (parseHueDeg(ch[2]) * Math.PI) / 180;
         A = C * Math.cos(H);
         B = C * Math.sin(H);
@@ -332,8 +341,8 @@
       const channels = slashParts[0].trim().split(/[\s,]+/).filter(Boolean);
       if (channels.length < 3) return null;
       const h = parseHueDeg(channels[0]);
-      const sat = parseFloat(channels[1]);
-      const lig = parseFloat(channels[2]);
+      const sat = channels[1].trim() === "none" ? 0 : parseFloat(channels[1]);
+      const lig = channels[2].trim() === "none" ? 0 : parseFloat(channels[2]);
       if (![h, sat, lig].every(Number.isFinite)) return null;
       const rgb = hslToRgb(h, clamp(sat / 100, 0, 1), clamp(lig / 100, 0, 1));
       const alphaRaw = slashParts.length > 1 ? slashParts[1] : channels[3];
@@ -431,15 +440,18 @@
    * when the target is unreachable (e.g. 7:1 on a mid-luminance background) it returns the best
    * achievable color, or the original if nothing beats it.
    */
-  function ensureContrast(fg, bg, minRatio = 4.5) {
+  function ensureContrast(fg, bg, minRatio = 4.5, opts) {
     const alpha = fg.a ?? 1;
     const original = { r: fg.r, g: fg.g, b: fg.b, a: alpha };
+    if (alpha <= 0) return original;
     const originalRatio = effectiveContrast(original, bg);
     if (originalRatio >= minRatio) return original;
 
     const { h, s, l } = rgbToHsl(fg.r, fg.g, fg.b);
-    // Translucent text first tries to keep its alpha; if that cannot reach the target, go opaque.
-    const alphas = alpha < 1 ? [alpha, 1] : [1];
+    // Keep alpha on very faint colors (< 0.2) or when requested; for semi-translucent body text
+    // (>= 0.2), try keeping alpha first and fall back to opaque only if needed to reach contrast.
+    const preserveAlpha = Boolean(opts && opts.preserveAlpha) || alpha < 0.2;
+    const alphas = alpha < 1 ? (preserveAlpha ? [alpha] : [alpha, 1]) : [1];
     let fallback = null;
     for (const a of alphas) {
       const lighter = searchLightness(h, s, a, l, 1, bg, minRatio);
@@ -459,13 +471,45 @@
   function transformColor(rgba, role, targetTheme, opts) {
     if (!rgba) return null;
     if (rgba.a === 0) return rgba;
-    // "ring" (outline / focus indicators) is foreground-like but only needs non-text contrast (WCAG 1.4.11, 3:1)
-    if (role === "ring") {
-      return transformColor(rgba, "text", targetTheme, { ...opts, textContrast: RING_CONTRAST });
-    }
     const { h, s, l } = rgbToHsl(rgba.r, rgba.g, rgba.b);
     const a = rgba.a;
     const textTarget = (opts && opts.textContrast) || DEFAULT_TEXT_CONTRAST;
+
+    // "ring" (outline / focus indicators): non-text contrast (WCAG 1.4.11, 3:1), preserving subtle low-alpha rings
+    if (role === "ring") {
+      if (targetTheme === "dark") {
+        if (l < 0.25 && s < 0.15 && a < 0.45) return { r: 255, g: 255, b: 255, a };
+        if (l < 0.58 && s < 0.15) {
+          const t = l / 0.58;
+          const nextL = 0.85 - t * 0.25;
+          return ensureContrast({ ...hslToRgb(h, s, nextL), a }, DARK_CANVAS_RGB, RING_CONTRAST, { preserveAlpha: a < 0.5 });
+        }
+        return ensureContrast(rgba, DARK_CANVAS_RGB, RING_CONTRAST, { preserveAlpha: a < 0.5 });
+      }
+      if (l > 0.85 && s < 0.15 && a < 0.5) return { r: 0, g: 0, b: 0, a };
+      if (l > 0.45 && s < 0.15) {
+        const t = (l - 0.45) / 0.55;
+        const nextL = 0.42 - t * 0.33;
+        return ensureContrast({ ...hslToRgb(h, s, nextL), a }, LIGHT_CANVAS_RGB, RING_CONTRAST, { preserveAlpha: a < 0.5 });
+      }
+      return ensureContrast(rgba, LIGHT_CANVAS_RGB, RING_CONTRAST, { preserveAlpha: a < 0.5 });
+    }
+
+    // "shadow" (box-shadow / text-shadow): keep dark drop shadows dark instead of turning them into white/gray glows
+    if (role === "shadow") {
+      if (targetTheme === "dark") {
+        if (l > 0.5) {
+          const t = (l - 0.5) / 0.5;
+          const nextL = 0.22 - t * 0.16;
+          return { ...hslToRgb(h, Math.min(s, 0.35), nextL), a };
+        }
+        return rgba;
+      }
+      if (l > 0.85 && s < 0.15 && a < 0.5) {
+        return { r: 0, g: 0, b: 0, a };
+      }
+      return rgba;
+    }
 
     if (targetTheme === "dark") {
       if (role === "bg") {
@@ -508,6 +552,10 @@
 
     // targetTheme === "light"
     if (role === "bg") {
+      // Keep dark translucent modal scrims dark instead of turning them into white fog behind dialogs
+      if (l < 0.15 && s < 0.15 && a >= 0.3 && a < 0.9) {
+        return rgba;
+      }
       if (l < 0.5) {
         const t = l / 0.5;
         const nextL = 0.99 - t * 0.14;
@@ -533,10 +581,7 @@
       if (l < 0.18 && s < 0.15) {
         return { r: 245, g: 245, b: 245, a };
       }
-      if (s >= 0.15) {
-        return ensureContrast(rgba, LIGHT_CANVAS_RGB, textTarget);
-      }
-      return rgba;
+      return ensureContrast(rgba, LIGHT_CANVAS_RGB, textTarget);
     }
     if (l < 0.55) {
       const t = l / 0.55;
@@ -555,7 +600,7 @@
   // var(...) allows two levels of nested parentheses so fallbacks like var(--x, rgba(0,0,0,.5)) or
   // var(--a, var(--b, #fff)) are captured whole (alternation branches start with disjoint chars: no backtracking blow-up).
   const VALUE_TOKEN_RE =
-    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|ok(?:lab|lch)\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/g;
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|ok(?:lab|lch)\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/gi;
 
   function transformVarFallback(varToken, role, targetTheme, opts) {
     const inner = varToken.slice(4, -1);
@@ -592,15 +637,24 @@
     return changed ? out : value;
   }
 
-  function extractFirstColorFromValue(value) {
-    if (typeof value !== "string") return null;
-    VALUE_TOKEN_RE.lastIndex = 0;
+  function extractFirstColorFromValue(value, depth = 0) {
+    if (typeof value !== "string" || depth > 4) return null;
+    const re = new RegExp(VALUE_TOKEN_RE.source, VALUE_TOKEN_RE.flags);
     let m;
-    while ((m = VALUE_TOKEN_RE.exec(value)) !== null) {
+    while ((m = re.exec(value)) !== null) {
       const token = m[0];
       if (token[0] === '"' || token[0] === "'") continue;
       const lower = token.toLowerCase();
-      if (lower.startsWith("url(") || lower.startsWith("var(")) continue;
+      if (lower.startsWith("url(")) continue;
+      if (lower.startsWith("var(")) {
+        const inner = token.slice(4, -1);
+        const commaIdx = inner.indexOf(",");
+        if (commaIdx !== -1) {
+          const found = extractFirstColorFromValue(inner.slice(commaIdx + 1), depth + 1);
+          if (found) return found;
+        }
+        continue;
+      }
       const parsed = parseColor(token);
       if (parsed) return parsed;
     }
@@ -698,7 +752,7 @@
     return (
       prelude.length > 0 &&
       prelude.length <= MAX_PRELUDE_LENGTH &&
-      !prelude.includes("<")
+      !/<\/style/i.test(prelude)
     );
   }
 
@@ -723,8 +777,8 @@
         let paren = 0;
         while (i < endIdx) {
           const ch = src[i];
+          if (ch === "\\" && i + 1 < endIdx) { i += 2; continue; }
           if (quote) {
-            if (ch === "\\" && i + 1 < endIdx) { i += 2; continue; }
             if (ch === quote) quote = "";
             i++;
             continue;
@@ -755,8 +809,8 @@
         quote = "";
         while (i < endIdx && depth > 0) {
           const ch = src[i];
+          if (ch === "\\" && i + 1 < endIdx) { i += 2; continue; }
           if (quote) {
-            if (ch === "\\" && i + 1 < endIdx) { i += 2; continue; }
             if (ch === quote) quote = "";
             i++;
             continue;
