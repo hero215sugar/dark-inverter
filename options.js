@@ -17,6 +17,7 @@
   const addOverrideForm = document.getElementById("addOverrideForm");
   const ovOriginInput = document.getElementById("ovOrigin");
   const ovSelectorInput = document.getElementById("ovSelector");
+  const ovActionSelect = document.getElementById("ovAction");
   const ovErrorEl = document.getElementById("ovError");
   const overrideListEl = document.getElementById("overrideList");
 
@@ -53,6 +54,14 @@
     if (mode === "invert") return "Invert";
     if (mode === "light") return "Light";
     return "Dynamic";
+  }
+
+  function formatContrastBadge(contrast) {
+    if (contrast === null || contrast === undefined) return "";
+    if (contrast === "off") return "Clarity Off";
+    if (contrast === "AA") return "Clarity AA";
+    if (contrast === "AAA") return "Clarity AAA";
+    return `Clarity ${Number(contrast).toFixed(1)}:1`;
   }
 
   function parseExcludes(raw) {
@@ -173,6 +182,62 @@
     excludesRow.appendChild(excludesWrap);
     form.appendChild(excludesRow);
 
+    // Per-site clarity / contrast ratio override
+    const clarityRow = document.createElement("div");
+    clarityRow.className = "clarity-row";
+    const clarityLabel = document.createElement("span");
+    clarityLabel.textContent = "Clarity:";
+    const claritySelect = document.createElement("select");
+    claritySelect.setAttribute("aria-label", "Per-site clarity level");
+    for (const [val, label] of [
+      ["global", "Global default"],
+      ["off", "Off"],
+      ["AA", "AA (4.5:1)"],
+      ["AAA", "AAA (7:1)"],
+      ["custom", "Custom ratio"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      claritySelect.appendChild(opt);
+    }
+    const claritySlider = document.createElement("input");
+    claritySlider.type = "range";
+    claritySlider.min = "3";
+    claritySlider.max = "10";
+    claritySlider.step = "0.5";
+    claritySlider.setAttribute("aria-label", "Per-site target contrast ratio");
+    const clarityReadout = document.createElement("span");
+    clarityReadout.className = "clarity-readout";
+
+    const initialContrast = matcher.normalizeSiteContrast(site.contrast);
+    if (initialContrast === null) {
+      claritySelect.value = "global";
+      claritySlider.value = "7";
+    } else if (initialContrast === "off" || initialContrast === "AA" || initialContrast === "AAA") {
+      claritySelect.value = initialContrast;
+      claritySlider.value = String(matcher.contrastLevelToRatio(initialContrast) || 7);
+    } else {
+      claritySelect.value = "custom";
+      claritySlider.value = String(Math.min(10, Math.max(3, initialContrast)));
+    }
+
+    const syncClarityUi = () => {
+      const isCustom = claritySelect.value === "custom";
+      claritySlider.hidden = !isCustom;
+      clarityReadout.hidden = !isCustom;
+      clarityReadout.textContent = `${Number(claritySlider.value).toFixed(1)}:1`;
+    };
+    syncClarityUi();
+    claritySelect.addEventListener("change", syncClarityUi);
+    claritySlider.addEventListener("input", syncClarityUi);
+
+    clarityRow.appendChild(clarityLabel);
+    clarityRow.appendChild(claritySelect);
+    clarityRow.appendChild(claritySlider);
+    clarityRow.appendChild(clarityReadout);
+    form.appendChild(clarityRow);
+
     // Skip pages that already have the target theme (dark for Dynamic/Invert, light for Light)
     const detectRow = document.createElement("label");
     detectRow.className = "detect-row";
@@ -261,11 +326,19 @@
         return;
       }
 
+      const nextContrast =
+        claritySelect.value === "global"
+          ? null
+          : claritySelect.value === "custom"
+            ? matcher.normalizeSiteContrast(Number(claritySlider.value))
+            : claritySelect.value;
+
       const nextEntry = {
         pattern: parsed.normalized,
         tags: nextTags,
         mode: nextMode,
         detect: detectInput.checked,
+        contrast: nextContrast,
         excludes: nextExcludes,
       };
       const idx = normalized.findIndex((s) => s.pattern === site.pattern);
@@ -315,6 +388,14 @@
       forceBadge.textContent = "Always apply";
       forceBadge.title = "Applied even when the page already has this theme";
       metaList.appendChild(forceBadge);
+    }
+    const clarityText = formatContrastBadge(site.contrast);
+    if (clarityText) {
+      const clarityBadge = document.createElement("span");
+      clarityBadge.className = "mode-badge";
+      clarityBadge.textContent = clarityText;
+      clarityBadge.title = "Per-site clarity override";
+      metaList.appendChild(clarityBadge);
     }
 
     for (const tag of site.tags) {
@@ -381,7 +462,20 @@
 
   async function renderPreferences() {
     const stored = await chrome.storage.local.get(["contrastLevel", "autoContrast", "smartIcons"]);
-    contrastLevelSelect.value = matcher.resolveContrastLevel(stored);
+    const level = matcher.resolveContrastLevel(stored);
+    // If a custom numeric global ratio was saved from the popup, show it cleanly in the select
+    const customOpt = contrastLevelSelect.querySelector('option[data-custom="1"]');
+    if (typeof level === "number") {
+      const opt = customOpt || document.createElement("option");
+      opt.dataset.custom = "1";
+      opt.value = String(level);
+      opt.textContent = `Custom (${level.toFixed(1)}:1)`;
+      if (!customOpt) contrastLevelSelect.appendChild(opt);
+      contrastLevelSelect.value = String(level);
+    } else {
+      if (customOpt) customOpt.remove();
+      contrastLevelSelect.value = level;
+    }
     const iconsOn = stored.smartIcons !== false;
     smartIconsToggle.classList.toggle("on", iconsOn);
     smartIconsToggle.setAttribute("aria-checked", iconsOn ? "true" : "false");
@@ -516,6 +610,34 @@
         const actions = document.createElement("div");
         actions.className = "actions";
 
+        const actionSelect = document.createElement("select");
+        actionSelect.className = "override-action";
+        actionSelect.setAttribute("aria-label", `Action for override ${item.selector}`);
+        for (const [val, label] of [
+          ["invert", "Invert"],
+          ["keep", "Keep original"],
+          ["contrast", "High contrast"],
+        ]) {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = label;
+          actionSelect.appendChild(opt);
+        }
+        actionSelect.value =
+          item.action === "keep" || item.action === "contrast" ? item.action : "invert";
+        actionSelect.addEventListener("change", async () => {
+          const { overrides: fresh = {} } = await chrome.storage.local.get("overrides");
+          if (!fresh || Array.isArray(fresh) || !Array.isArray(fresh[origin])) return;
+          const target = fresh[origin].find((o) => o && o.selector === item.selector);
+          if (!target) return;
+          target.action =
+            actionSelect.value === "keep" || actionSelect.value === "contrast"
+              ? actionSelect.value
+              : "invert";
+          await chrome.storage.local.set({ overrides: fresh });
+        });
+        actions.appendChild(actionSelect);
+
         const toggleBtn = document.createElement("button");
         toggleBtn.type = "button";
         toggleBtn.className = "toggle" + (item.enabled ? " on" : "");
@@ -593,7 +715,7 @@
       activeTagFilter = null;
     }
     await chrome.storage.local.set({
-      darkSites: [...normalized, { pattern: parsed.normalized, tags, mode, detect: true, excludes }],
+      darkSites: [...normalized, { pattern: parsed.normalized, tags, mode, detect: true, contrast: null, excludes }],
     });
   });
 
@@ -631,9 +753,13 @@
     }
 
     showError(ovErrorEl, "");
+    const action =
+      ovActionSelect && (ovActionSelect.value === "keep" || ovActionSelect.value === "contrast")
+        ? ovActionSelect.value
+        : "invert";
     ovOriginInput.value = "";
     ovSelectorInput.value = "";
-    nextOverrides[key].push({ selector, enabled: true });
+    nextOverrides[key].push({ selector, action, enabled: true });
     await chrome.storage.local.set({ overrides: nextOverrides });
   });
 

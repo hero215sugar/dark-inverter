@@ -117,6 +117,43 @@
   }
   .mode-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .contrast-group, .theme-group { grid-template-columns: 1fr 1fr 1fr; }
+  .clarity-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .clarity-val {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .link-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: 11px;
+    color: var(--track-on);
+    cursor: pointer;
+  }
+  .link-btn:hover { text-decoration: underline; }
+  .slider-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .slider-row input[type="range"] {
+    flex: 1;
+    margin: 0;
+    accent-color: var(--track-on);
+    cursor: pointer;
+  }
+  .slider-row input[type="range"]:disabled { opacity: 0.45; cursor: not-allowed; }
+  .slider-tick {
+    font-size: 10px;
+    color: var(--muted);
+    min-width: 18px;
+    text-align: center;
+  }
 
   .rule-info {
     width: 100%;
@@ -186,11 +223,30 @@
     ></button>
   </div>
 
-  <span class="sub-label" id="contrastLabel">Contrast guard (Dynamic mode)</span>
+  <div class="row">
+    <span class="sub-label" id="contrastLabel">Clarity</span>
+    <span class="clarity-meta">
+      <span id="contrastValue" class="clarity-val">7.0:1</span>
+      <button id="contrastReset" class="link-btn" type="button" hidden title="Use global clarity default">Reset</button>
+    </span>
+  </div>
   <div class="mode-group contrast-group" role="group" aria-labelledby="contrastLabel">
     <button id="contrastOff" class="mode-btn" type="button" aria-pressed="false" title="Do not adjust text contrast">Off</button>
     <button id="contrastAA" class="mode-btn" type="button" aria-pressed="false" title="WCAG AA: 4.5:1 text, 3:1 large text">AA</button>
     <button id="contrastAAA" class="mode-btn" type="button" aria-pressed="true" title="WCAG AAA: 7:1 text, 4.5:1 large text">AAA</button>
+  </div>
+  <div class="slider-row">
+    <span class="slider-tick">3</span>
+    <input
+      id="contrastSlider"
+      type="range"
+      min="3"
+      max="10"
+      step="0.5"
+      value="7"
+      aria-label="Target contrast ratio"
+    >
+    <span class="slider-tick">10</span>
   </div>
 
   <div id="ruleInfo" class="rule-info" hidden></div>

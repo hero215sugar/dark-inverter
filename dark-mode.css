@@ -125,6 +125,10 @@ html[data-dark-inverter="on"]:root body [data-dark-inverter-override="none"] {
   filter: none !important;
 }
 
+html[data-dark-inverter="on"]:root body [data-dark-inverter-override="contrast"] {
+  filter: contrast(1.35) !important;
+}
+
 /* Top-layer fullscreen elements escape the root filter — remove all counter-inversion inside fullscreen
    (covers both document.body.requestFullscreen() and descendant fullscreen elements) */
 html[data-dark-inverter="on"]:root body:fullscreen,

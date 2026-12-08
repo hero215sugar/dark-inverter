@@ -299,15 +299,41 @@
     return detect !== false;
   }
 
+  /** Per-site contrast override: null (inherit global), "off", "AA", "AAA", or numeric ratio 3..12. */
+  function normalizeSiteContrast(val) {
+    if (val === null || val === undefined || val === "") return null;
+    if (val === "off" || val === "AA" || val === "AAA") return val;
+    const n = typeof val === "number" ? val : typeof val === "string" && /^\d+(?:\.\d+)?$/.test(val.trim()) ? Number(val) : NaN;
+    if (Number.isFinite(n)) {
+      if (n <= 0) return "off";
+      const clamped = Math.min(12, Math.max(3, Math.round(n * 10) / 10));
+      if (clamped === 4.5) return "AA";
+      if (clamped === 7) return "AAA";
+      return clamped;
+    }
+    return null;
+  }
+
   /**
-   * Resolves the Auto-Contrast level from storage: { contrastLevel: "off" | "AA" | "AAA" }.
+   * Resolves the Auto-Contrast level from storage: { contrastLevel: "off" | "AA" | "AAA" | number }.
+   * Optional per-site `siteContrast` takes precedence when set (non-null).
    * Migrates the legacy boolean `autoContrast` (false -> "off"); new installs default to "AAA".
    */
-  function resolveContrastLevel(stored) {
-    const level = stored && stored.contrastLevel;
-    if (level === "off" || level === "AA" || level === "AAA") return level;
+  function resolveContrastLevel(stored, siteContrast) {
+    const siteNorm = normalizeSiteContrast(siteContrast);
+    if (siteNorm !== null) return siteNorm;
+    const globalNorm = normalizeSiteContrast(stored && stored.contrastLevel);
+    if (globalNorm !== null) return globalNorm;
     if (stored && stored.autoContrast === false) return "off";
     return "AAA";
+  }
+
+  function contrastLevelToRatio(level) {
+    const norm = normalizeSiteContrast(level);
+    if (norm === "off") return 0;
+    if (norm === "AA") return 4.5;
+    if (norm === "AAA" || norm === null) return 7;
+    return norm;
   }
 
   function normalizeExcludes(rawExcludes) {
@@ -332,7 +358,7 @@
   function normalizeSiteEntry(entry) {
     if (typeof entry === "string") {
       const normalized = normalizePatternString(entry);
-      return normalized ? { pattern: normalized, tags: [], mode: "dynamic", detect: true, excludes: [] } : null;
+      return normalized ? { pattern: normalized, tags: [], mode: "dynamic", detect: true, contrast: null, excludes: [] } : null;
     }
     if (entry && typeof entry === "object" && typeof entry.pattern === "string") {
       const normalized = normalizePatternString(entry.pattern);
@@ -342,6 +368,7 @@
         tags: normalizeTags(entry.tags),
         mode: normalizeMode(entry.mode),
         detect: normalizeDetect(entry.detect),
+        contrast: normalizeSiteContrast(entry.contrast),
         excludes: normalizeExcludes(entry.excludes),
       };
     }
@@ -359,6 +386,7 @@
         existing.tags = normalizeTags([...existing.tags, ...normalized.tags]);
         if (normalized.mode !== "dynamic") existing.mode = normalized.mode;
         existing.detect = existing.detect && normalized.detect;
+        if (normalized.contrast !== null) existing.contrast = normalized.contrast;
         existing.excludes = normalizeExcludes([...existing.excludes, ...normalized.excludes]);
       } else {
         byPattern.set(normalized.pattern, normalized);
@@ -565,10 +593,10 @@
     return best ? best.mode : null;
   }
 
-  /** { mode, detect } for the most specific matching site, or null. */
+  /** { mode, detect, contrast } for the most specific matching site, or null. */
   function resolveSiteSettings(rawSites, targetUrlStr) {
     const best = resolveSiteEntry(rawSites, targetUrlStr);
-    return best ? { mode: best.mode, detect: best.detect } : null;
+    return best ? { mode: best.mode, detect: best.detect, contrast: best.contrast } : null;
   }
 
   /** Sets `detect` on every site entry matching the URL (no-op when none match). */
@@ -577,6 +605,15 @@
     if (!isHttpUrl(targetUrlStr)) return normalized;
     const matchedPatterns = new Set(findMatchingSites(normalized, targetUrlStr).map((s) => s.pattern));
     return normalized.map((s) => (matchedPatterns.has(s.pattern) ? { ...s, detect: normalizeDetect(detect) } : s));
+  }
+
+  /** Sets per-site `contrast` (null = inherit global) on every site entry matching the URL. */
+  function setSiteContrastForUrl(rawSites, targetUrlStr, contrast) {
+    const normalized = normalizeSites(rawSites);
+    if (!isHttpUrl(targetUrlStr)) return normalized;
+    const nextContrast = normalizeSiteContrast(contrast);
+    const matchedPatterns = new Set(findMatchingSites(normalized, targetUrlStr).map((s) => s.pattern));
+    return normalized.map((s) => (matchedPatterns.has(s.pattern) ? { ...s, contrast: nextContrast } : s));
   }
 
   function toggleSiteForUrl(rawSites, targetUrlStr, defaultMode = "dynamic") {
@@ -588,7 +625,7 @@
       return normalized.filter((s) => !matchedPatterns.has(s.pattern));
     }
     const origin = new URL(targetUrlStr).origin;
-    return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode), detect: true, excludes: [] }];
+    return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode), detect: true, contrast: null, excludes: [] }];
   }
 
   function setSiteModeForUrl(rawSites, targetUrlStr, mode) {
@@ -603,7 +640,7 @@
       );
     }
     const origin = new URL(targetUrlStr).origin;
-    return [...normalized, { pattern: origin, tags: [], mode: nextMode, detect: true, excludes: [] }];
+    return [...normalized, { pattern: origin, tags: [], mode: nextMode, detect: true, contrast: null, excludes: [] }];
   }
 
   function toChromeMatchHost(host) {
@@ -696,7 +733,9 @@
     normalizeTags,
     normalizeMode,
     normalizeDetect,
+    normalizeSiteContrast,
     resolveContrastLevel,
+    contrastLevelToRatio,
     normalizeExcludes,
     normalizeSiteEntry,
     normalizeSites,
@@ -710,6 +749,7 @@
     toggleSiteForUrl,
     setSiteModeForUrl,
     setSiteDetectForUrl,
+    setSiteContrastForUrl,
     buildRegistrationPlan,
     toggleSubdomainWildcard,
   };

@@ -652,6 +652,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
     const tag = typeof msg.tag === "string" ? msg.tag.slice(0, 32).toLowerCase() : "";
+    const action = msg.action === "keep" || msg.action === "contrast" ? msg.action : "invert";
     const origin = new URL(tabUrl).origin;
 
     (async () => {
@@ -663,12 +664,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!Array.isArray(overrides[origin])) {
           overrides[origin] = [];
         }
-        const exists = overrides[origin].some((o) => o.selector === selector);
-        if (!exists) {
-          overrides[origin].push({ selector, tag, enabled: true });
+        const existing = overrides[origin].find((o) => o && o.selector === selector);
+        if (existing) {
+          existing.action = action;
+          existing.enabled = true;
+          await chrome.storage.local.set({ overrides });
+        } else {
+          overrides[origin].push({ selector, tag, action, enabled: true });
           await chrome.storage.local.set({ overrides });
         }
-        sendResponse({ ok: true, duplicate: exists });
+        sendResponse({ ok: true, duplicate: Boolean(existing) });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || "Failed to save override." });
       }

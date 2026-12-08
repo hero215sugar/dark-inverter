@@ -117,8 +117,24 @@
   // Max alpha for a black background treated as a subtle tint (swapped to white in dark mode) rather than a scrim
   const TINT_MAX_ALPHA = 0.25;
 
+  const MIN_CUSTOM_CONTRAST = 3.0;
+  const MAX_CUSTOM_CONTRAST = 12.0;
+
   function normalizeContrastLevel(level) {
-    return level === "AA" || level === "AAA" || level === "off" ? level : "AAA";
+    if (level === "AA" || level === "AAA" || level === "off") return level;
+    if (typeof level === "number" && Number.isFinite(level)) {
+      if (level <= 0) return "off";
+      return Math.round(clamp(level, MIN_CUSTOM_CONTRAST, MAX_CUSTOM_CONTRAST) * 10) / 10;
+    }
+    return "AAA";
+  }
+
+  function contrastLevelToRatio(level) {
+    const norm = normalizeContrastLevel(level);
+    if (norm === "off") return 0;
+    if (norm === "AA") return CONTRAST_LEVELS.AA.normal;
+    if (norm === "AAA") return CONTRAST_LEVELS.AAA.normal;
+    return norm;
   }
 
   function isLargeText(fontSizePx, fontWeight) {
@@ -127,16 +143,22 @@
     return size >= 24 || (size >= 18.66 && weight >= 700);
   }
 
-  /** Minimum contrast ratio for text of the given size/weight at a level ("off" -> 0). */
+  /** Minimum contrast ratio for text of the given size/weight at a level ("off" -> 0, or numeric ratio 3..12). */
   function contrastTargetFor(level, fontSizePx, fontWeight) {
-    const spec = CONTRAST_LEVELS[normalizeContrastLevel(level)];
-    if (!spec) return 0;
-    return isLargeText(fontSizePx, fontWeight) ? spec.large : spec.normal;
+    const norm = normalizeContrastLevel(level);
+    if (norm === "off") return 0;
+    const large = isLargeText(fontSizePx, fontWeight);
+    const spec = CONTRAST_LEVELS[norm];
+    if (spec) return large ? spec.large : spec.normal;
+    return large ? Math.max(3, Math.round(norm * 0.65 * 100) / 100) : norm;
   }
 
   /** Text target used when rewriting stylesheets (no font metrics available). */
   function stylesheetTextContrast(level) {
-    return normalizeContrastLevel(level) === "AAA" ? CONTRAST_LEVELS.AAA.normal : DEFAULT_TEXT_CONTRAST;
+    const norm = normalizeContrastLevel(level);
+    if (norm === "AAA") return CONTRAST_LEVELS.AAA.normal;
+    if (typeof norm === "number") return norm;
+    return DEFAULT_TEXT_CONTRAST;
   }
 
   function clamp(v, min, max) {
@@ -856,6 +878,7 @@
     effectiveContrast,
     CONTRAST_LEVELS,
     normalizeContrastLevel,
+    contrastLevelToRatio,
     isLargeText,
     contrastTargetFor,
     stylesheetTextContrast,

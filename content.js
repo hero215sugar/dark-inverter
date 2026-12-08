@@ -415,10 +415,22 @@
     if (currentMode === "dynamic") ensureOverrideStyle();
     for (const o of currentOverrides) {
       if (!o || !o.enabled || typeof o.selector !== "string") continue;
+      const action = o.action === "keep" || o.action === "contrast" ? o.action : "invert";
       try {
         document.querySelectorAll(o.selector).forEach((el) => {
           if (currentMode === "dynamic") {
+            // Dynamic mode: "invert" filter-inverts, "keep" ("none") leaves untouched, "contrast" boosts text clarity
+            const attrVal = action === "keep" ? "none" : action;
+            el.setAttribute("data-dark-inverter-override", attrVal);
+            return;
+          }
+          if (action === "keep") {
+            // Invert mode: counter-invert so element preserves original colors
             el.setAttribute("data-dark-inverter-override", "invert");
+            return;
+          }
+          if (action === "contrast") {
+            el.setAttribute("data-dark-inverter-override", "contrast");
             return;
           }
           const tag = el.tagName.toUpperCase();
@@ -997,7 +1009,7 @@
 
   async function applyMode(nextMode, overrides, level, detect) {
     currentOverrides = Array.isArray(overrides) ? overrides : [];
-    contrastLevel = level === "off" || level === "AA" ? level : "AAA";
+    contrastLevel = matcher.resolveContrastLevel({ contrastLevel: level });
     const prevSiteMode = siteMode;
     const prevDetect = siteDetect;
     siteMode = nextMode === "invert" || nextMode === "light" ? nextMode : "dynamic";
@@ -1094,7 +1106,7 @@
       await applyMode(
         settings ? settings.mode : "off",
         siteOverrides,
-        matcher.resolveContrastLevel(stored),
+        matcher.resolveContrastLevel(stored, settings ? settings.contrast : null),
         settings ? settings.detect : true
       );
     } catch {

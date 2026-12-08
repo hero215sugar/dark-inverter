@@ -221,14 +221,32 @@
     function isProtectedElement(el) {
       if (!el || el.nodeType !== 1) return true;
       if (typeof el.closest === "function") {
-        // User overrides: "invert" subtrees are filter-inverted, so recoloring/contrast fixes inside
-        // them would be flipped again; "none" (legacy) means "leave untouched".
-        if (el.closest("[data-dark-inverter-override]")) return true;
+        // User overrides: "invert" subtrees are filter-inverted and "none" ("Keep original") subtrees
+        // stay untouched; "contrast" ("High contrast") intentionally stays eligible for Auto-Contrast.
+        if (el.closest('[data-dark-inverter-override="invert"], [data-dark-inverter-override="none"]')) return true;
         if (domProcessor.VIDEO_PLAYER_SELECTOR && el.closest(domProcessor.VIDEO_PLAYER_SELECTOR)) {
           return true;
         }
         if (safeClosest(el, PLAYER_UI_SELECTOR)) return true;
         if (fixProtectSelector && safeClosest(el, fixProtectSelector)) return true;
+      }
+      return false;
+    }
+
+    function hasContrastOverrides(root) {
+      if (!root) return false;
+      if (root.nodeType === 1 && typeof root.closest === "function" && root.closest('[data-dark-inverter-override="contrast"]')) {
+        return true;
+      }
+      try {
+        if (typeof root.querySelector === "function") {
+          return Boolean(root.querySelector('[data-dark-inverter-override="contrast"]'));
+        }
+        if (typeof root.querySelectorAll === "function") {
+          return root.querySelectorAll('[data-dark-inverter-override="contrast"]').length > 0;
+        }
+      } catch {
+        return false;
       }
       return false;
     }
@@ -1159,7 +1177,10 @@
      * to prevent forced synchronous layout thrashing.
      */
     function runAutoContrast(root) {
-      if (!active || !isGuardOn() || !root || targetTheme === "skip") return;
+      if (!active || !root || targetTheme === "skip") return;
+      const guardOn = isGuardOn();
+      const contrastOnly = !guardOn;
+      if (contrastOnly && !hasContrastOverrides(root)) return;
 
       // Clear previous contrast overrides inside root before re-measuring so class/state changes
       // (e.g. deselecting a nudged colored button) evaluate against the page's updated styles.
@@ -1173,32 +1194,51 @@
         }
       }
 
-      const candidates = [];
-      if (root.nodeType === 1 && typeof root.matches === "function" && root.matches(CONTRAST_TARGET_SELECTOR)) {
-        candidates.push(root);
-      }
-      if (typeof root.querySelectorAll === "function") {
-        for (const el of root.querySelectorAll(CONTRAST_TARGET_SELECTOR)) {
-          candidates.push(el);
-        }
-      }
-      // Custom elements holding text directly (YouTube <yt-formatted-string>, Reddit <faceplate-*>)
-      // cannot be matched by a CSS selector: find them through their text nodes.
-      if (typeof d.createTreeWalker === "function" && (root.nodeType === 1 || root.nodeType === 11)) {
-        const seen = new Set();
-        try {
-          const walker = d.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
-          let visited = 0;
-          let node;
-          while ((node = walker.nextNode()) && visited++ < MAX_CONTRAST_SCAN * 4) {
-            const parent = node.parentElement;
-            if (!parent || seen.has(parent) || parent.tagName.indexOf("-") === -1) continue;
-            if (!node.data || !node.data.trim()) continue;
-            seen.add(parent);
-            candidates.push(parent);
+      const scanRoots = [];
+      if (contrastOnly) {
+        if (root.nodeType === 1 && typeof root.closest === "function" && root.closest('[data-dark-inverter-override="contrast"]')) {
+          scanRoots.push(root);
+        } else if (typeof root.querySelectorAll === "function") {
+          for (const el of root.querySelectorAll('[data-dark-inverter-override="contrast"]')) {
+            scanRoots.push(el);
           }
-        } catch {
-          // Ignore
+        }
+      } else {
+        scanRoots.push(root);
+      }
+
+      const candidates = [];
+      const seenCandidates = new Set();
+      const addCandidate = (el) => {
+        if (!el || seenCandidates.has(el)) return;
+        seenCandidates.add(el);
+        candidates.push(el);
+      };
+      for (const scanRoot of scanRoots) {
+        if (scanRoot.nodeType === 1 && typeof scanRoot.matches === "function" && scanRoot.matches(CONTRAST_TARGET_SELECTOR)) {
+          addCandidate(scanRoot);
+        }
+        if (typeof scanRoot.querySelectorAll === "function") {
+          for (const el of scanRoot.querySelectorAll(CONTRAST_TARGET_SELECTOR)) {
+            addCandidate(el);
+          }
+        }
+        // Custom elements holding text directly (YouTube <yt-formatted-string>, Reddit <faceplate-*>)
+        // cannot be matched by a CSS selector: find them through their text nodes.
+        if (typeof d.createTreeWalker === "function" && (scanRoot.nodeType === 1 || scanRoot.nodeType === 11)) {
+          try {
+            const walker = d.createTreeWalker(scanRoot, 4 /* NodeFilter.SHOW_TEXT */);
+            let visited = 0;
+            let node;
+            while ((node = walker.nextNode()) && visited++ < MAX_CONTRAST_SCAN * 4) {
+              const parent = node.parentElement;
+              if (!parent || seenCandidates.has(parent) || parent.tagName.indexOf("-") === -1) continue;
+              if (!node.data || !node.data.trim()) continue;
+              addCandidate(parent);
+            }
+          } catch {
+            // Ignore
+          }
         }
       }
 
@@ -1229,8 +1269,16 @@
         checked++;
         let bg = getEffectiveBackground(el);
         if (!bg) continue;
-        // WCAG 1.4.3 / 1.4.6: large text (>= 24px, or >= 18.66px bold) has a lower threshold
-        const target = colorEngine.contrastTargetFor(contrastLevel, parseFloat(cs.fontSize), parseInt(cs.fontWeight, 10));
+        // WCAG 1.4.3 / 1.4.6: large text (>= 24px, or >= 18.66px bold) has a lower threshold.
+        // Elements picked with "High contrast" enforce at least AAA clarity even if the page guard is Off/AA.
+        const fontSize = parseFloat(cs.fontSize);
+        const fontWeight = parseInt(cs.fontWeight, 10);
+        let target = colorEngine.contrastTargetFor(contrastLevel, fontSize, fontWeight);
+        if (safeClosest(el, '[data-dark-inverter-override="contrast"]')) {
+          const boost = colorEngine.contrastTargetFor("AAA", fontSize, fontWeight);
+          if (boost > target) target = boost;
+        }
+        if (target <= 0) continue;
         // Measure translucent text as rendered (composited over its background)
         let ratio = colorEngine.effectiveContrast(fg, bg);
         if (ratio >= target) continue;
@@ -1369,7 +1417,7 @@
         restoreProtectedElements();
         rewriteInlineStyles(d.body);
         rewriteSvgAttributes(d.body);
-        if (isGuardOn()) {
+        if (isGuardOn() || hasContrastOverrides(d.body)) {
           runAutoContrast(d.body);
         } else {
           restoreContrastFixes();
@@ -1440,6 +1488,9 @@
         }
       } else {
         restoreContrastFixes();
+        for (const r of targetRoots) {
+          if (hasContrastOverrides(r)) runAutoContrast(r);
+        }
       }
     }
 
@@ -1464,7 +1515,7 @@
       if (myRunId !== runId || !active) return;
       rewriteInlineStyles(shadowRoot);
       rewriteSvgAttributes(shadowRoot);
-      if (isGuardOn()) {
+      if (isGuardOn() || hasContrastOverrides(shadowRoot)) {
         runAutoContrast(shadowRoot);
       }
     }
