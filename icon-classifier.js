@@ -17,6 +17,11 @@
   const MAX_ICON_PX = 64; // both sides at or below: icon
   const THIN_SIDE_PX = 8; // or one side at or below (separators, underlines) ...
   const MAX_THIN_LONG_PX = 2000; // ... up to this length
+  // Wordmarks and taglines (Wikipedia's black <img src="wordmark.svg">): short, wide strips. The pixel
+  // and SVG-text checks below still keep anything colorful, photographic or already light.
+  const WORDMARK_MAX_H = 64;
+  const WORDMARK_MAX_W = 480;
+  const WORDMARK_MIN_ASPECT = 2.5;
   const SAMPLE_SIDE = 32; // decode at most 32x32 (~1000 pixels)
   const MAX_CANDIDATES = 2000; // pages with more candidates are skipped entirely
   const MAX_CONCURRENT = 4;
@@ -85,30 +90,87 @@
   function classifySvgText(text, theme, parseColor) {
     if (typeof text !== "string" || !text || typeof parseColor !== "function") return "keep";
     if (/<(?:image|foreignObject|linearGradient|radialGradient|pattern)\b/i.test(text)) return "keep";
+    // Each color is weighted by how much the shape using it draws (its path data length), so a wordmark's
+    // long black lettering outweighs a small colored accent (Wikipedia's wordmark with its blue puzzle
+    // piece). Colors outside a shape tag (CSS in <style>) get a nominal weight.
+    const NOMINAL_WEIGHT = 40;
     let counted = 0;
     let dark = 0;
     let light = 0;
     let colorful = 0;
-    SVG_COLOR_RE.lastIndex = 0;
-    let m;
-    let guard = 0;
-    while ((m = SVG_COLOR_RE.exec(text)) && guard++ < 400) {
-      const raw = m[1].toLowerCase();
-      if (raw === "none" || raw === "transparent" || raw === "inherit" || raw === "url") continue;
+    const addColor = (raw, weight) => {
+      raw = raw.toLowerCase();
+      if (raw === "none" || raw === "transparent" || raw === "inherit" || raw === "url") return;
       const c = raw === "currentcolor" ? { r: 0, g: 0, b: 0, a: 1 } : parseColor(raw);
-      if (!c || (c.a !== undefined && c.a < 0.1)) continue;
-      counted++;
+      if (!c || (c.a !== undefined && c.a < 0.1)) return;
+      counted += weight;
       const l = luminance(c.r, c.g, c.b);
-      if (l < 0.18) dark++;
-      else if (l > 0.6) light++;
+      if (l < 0.18) dark += weight;
+      else if (l > 0.6) light += weight;
       const max = Math.max(c.r, c.g, c.b);
       const min = Math.min(c.r, c.g, c.b);
-      if (max > 60 && (max - min) / max > 0.35) colorful++;
+      if (max > 60 && (max - min) / max > 0.35) colorful += weight;
+    };
+    const SHAPES = new Set(["path", "rect", "circle", "ellipse", "polygon", "polyline", "line", "text", "use"]);
+    const NON_PAINTING = new Set(["clippath", "mask", "defs", "symbol", "marker"]); // contents never paint directly
+    const attrOf = (attrs, name) => {
+      const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*["']([^"']*)["']`, "i").exec(attrs);
+      if (m) return m[1].trim();
+      const st = /(?:^|\s)style\s*=\s*["']([^"']*)["']/i.exec(attrs);
+      const sm = st && new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;]+)`, "i").exec(st[1]);
+      return sm ? sm[1].trim() : null;
+    };
+    const TAG_RE = /<style\b[^>]*>([\s\S]*?)<\/style>|<\/([a-zA-Z][\w:-]*)\s*>|<([a-zA-Z][\w:-]*)\b([^>]*?)(\/?)>/g;
+    const stack = [{ name: "", fill: "#000", stroke: null, hidden: false }]; // unset fill renders black
+    let tag;
+    let guard = 0;
+    while ((tag = TAG_RE.exec(text)) && guard++ < 4000) {
+      if (tag[1] !== undefined) {
+        // CSS colors in <style>: class-based fills we cannot attribute to shapes
+        SVG_COLOR_RE.lastIndex = 0;
+        let m;
+        let inner = 0;
+        while ((m = SVG_COLOR_RE.exec(tag[1])) && inner++ < 50) addColor(m[1], NOMINAL_WEIGHT);
+        continue;
+      }
+      if (tag[2] !== undefined) {
+        const closing = tag[2].toLowerCase();
+        for (let i = stack.length - 1; i > 0; i--) {
+          if (stack[i].name === closing) {
+            stack.length = i;
+            break;
+          }
+        }
+        continue;
+      }
+      const name = tag[3].toLowerCase();
+      const attrs = tag[4] || "";
+      const parent = stack[stack.length - 1];
+      const ctx = {
+        name,
+        fill: attrOf(attrs, "fill") || parent.fill,
+        stroke: attrOf(attrs, "stroke") || parent.stroke,
+        hidden: parent.hidden || NON_PAINTING.has(name),
+      };
+      if (!ctx.hidden) {
+        const stop = name === "stop" ? attrOf(attrs, "stop-color") : null;
+        if (stop) addColor(stop, NOMINAL_WEIGHT);
+        if (SHAPES.has(name)) {
+          const d = attrOf(attrs, "d");
+          const weight = Math.max(NOMINAL_WEIGHT, d ? d.length : 0);
+          if (ctx.fill) addColor(ctx.fill, weight);
+          if (ctx.stroke) addColor(ctx.stroke, Math.round(weight / 2));
+        }
+      }
+      if (tag[5] !== "/") stack.push(ctx); // popped again by its closing tag
     }
-    if (counted === 0) return theme === "dark" ? "invert" : "keep"; // default black fill
-    if (colorful / counted > 0.2) return "keep";
+    if (counted === 0) return "keep"; // nothing paints (or only none/transparent)
+    // A colored accent beside dominant monochrome lettering still inverts, as Wikipedia's own night mode
+    // does for its wordmark (invert + hue-rotate keeps the accent's hue)
     const wrongTone = (theme === "light" ? light : dark) / counted;
-    return wrongTone >= 0.8 ? "invert" : "keep";
+    if (colorful / counted > 0.3) return "keep";
+    if (colorful / counted > 0.2 && wrongTone < 0.7) return "keep";
+    return wrongTone >= 0.7 ? "invert" : "keep";
   }
 
   function base64ToBytes(b64) {
@@ -344,7 +406,8 @@
           continue;
         }
         const small = (w <= MAX_ICON_PX && h <= MAX_ICON_PX) ||
-          (Math.min(w, h) <= THIN_SIDE_PX && Math.max(w, h) <= MAX_THIN_LONG_PX);
+          (Math.min(w, h) <= THIN_SIDE_PX && Math.max(w, h) <= MAX_THIN_LONG_PX) ||
+          (h <= WORDMARK_MAX_H && w <= WORDMARK_MAX_W && w / h >= WORDMARK_MIN_ASPECT);
         if (!small) {
           if (markedUrl.has(el)) unmark(el);
           continue;

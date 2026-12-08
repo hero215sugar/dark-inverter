@@ -54,7 +54,7 @@
     const ratio = matcher.contrastLevelToRatio(level);
     if (level === "AA" || ratio === 4.5) return "4.5:1 · AA";
     if (level === "AAA" || ratio === 7) return "7.0:1 · AAA";
-    return `${ratio.toFixed(1)}:1`;
+    return ratio >= 18 ? `${ratio.toFixed(1)}:1 · Max` : `${ratio.toFixed(1)}:1`;
   }
 
   function setContrastVisual(level, isSiteOverride) {
@@ -65,7 +65,7 @@
     }
     contrastValueEl.textContent = formatContrastReadout(level);
     if (ratio > 0) {
-      contrastSlider.value = String(Math.min(10, Math.max(3, ratio)));
+      contrastSlider.value = String(Math.min(18, Math.max(3, ratio)));
     }
     contrastLabel.textContent = activeSiteMatched ? "Clarity (this site)" : "Clarity (global)";
     contrastResetBtn.hidden = !(activeSiteMatched && isSiteOverride);

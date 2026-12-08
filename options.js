@@ -204,7 +204,7 @@
     const claritySlider = document.createElement("input");
     claritySlider.type = "range";
     claritySlider.min = "3";
-    claritySlider.max = "10";
+    claritySlider.max = "18";
     claritySlider.step = "0.5";
     claritySlider.setAttribute("aria-label", "Per-site target contrast ratio");
     const clarityReadout = document.createElement("span");
@@ -219,7 +219,7 @@
       claritySlider.value = String(matcher.contrastLevelToRatio(initialContrast) || 7);
     } else {
       claritySelect.value = "custom";
-      claritySlider.value = String(Math.min(10, Math.max(3, initialContrast)));
+      claritySlider.value = String(Math.min(18, Math.max(3, initialContrast)));
     }
 
     const syncClarityUi = () => {
