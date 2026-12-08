@@ -257,6 +257,17 @@
     return mode === "invert" ? "invert" : "dynamic";
   }
 
+  /**
+   * Resolves the Auto-Contrast level from storage: { contrastLevel: "off" | "AA" | "AAA" }.
+   * Migrates the legacy boolean `autoContrast` (false -> "off"); new installs default to "AAA".
+   */
+  function resolveContrastLevel(stored) {
+    const level = stored && stored.contrastLevel;
+    if (level === "off" || level === "AA" || level === "AAA") return level;
+    if (stored && stored.autoContrast === false) return "off";
+    return "AAA";
+  }
+
   function normalizeExcludes(rawExcludes) {
     const items = Array.isArray(rawExcludes) ? rawExcludes : [];
     const out = [];
@@ -617,6 +628,7 @@
     normalizePatternString,
     normalizeTags,
     normalizeMode,
+    resolveContrastLevel,
     normalizeExcludes,
     normalizeSiteEntry,
     normalizeSites,

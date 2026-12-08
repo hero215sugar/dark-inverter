@@ -1,9 +1,9 @@
-// options.js — XSS-safe settings page supporting Dynamic/Invert modes, Auto-Contrast toggle, subdomain/path/query/hash URL patterns, tags, exclude paths, inline editing, and element overrides.
+// options.js — XSS-safe settings page supporting Dynamic/Invert modes, contrast level (Off/AA/AAA), subdomain/path/query/hash URL patterns, tags, exclude paths, inline editing, and element overrides.
 (function () {
   "use strict";
 
   const matcher = globalThis.DarkInverterMatcher;
-  const autoContrastToggle = document.getElementById("autoContrastToggle");
+  const contrastLevelSelect = document.getElementById("contrastLevelSelect");
   const addSiteForm = document.getElementById("addSiteForm");
   const newPatternInput = document.getElementById("newPattern");
   const newTagsInput = document.getElementById("newTags");
@@ -29,11 +29,6 @@
     if (!clearAllArmed) return;
     clearAllArmed = false;
     clearAllBtn.textContent = "Clear All Sites";
-  }
-
-  function setSwitchVisual(btn, isOn) {
-    btn.classList.toggle("on", isOn);
-    btn.setAttribute("aria-checked", isOn ? "true" : "false");
   }
 
   function showError(el, msg) {
@@ -354,8 +349,8 @@
   }
 
   async function renderPreferences() {
-    const { autoContrast = true } = await chrome.storage.local.get("autoContrast");
-    setSwitchVisual(autoContrastToggle, autoContrast !== false);
+    const stored = await chrome.storage.local.get(["contrastLevel", "autoContrast"]);
+    contrastLevelSelect.value = matcher.resolveContrastLevel(stored);
   }
 
   async function renderSites() {
@@ -513,11 +508,9 @@
     }
   }
 
-  autoContrastToggle.addEventListener("click", async () => {
-    const { autoContrast = true } = await chrome.storage.local.get("autoContrast");
-    const next = !(autoContrast !== false);
-    await chrome.storage.local.set({ autoContrast: next });
-    setSwitchVisual(autoContrastToggle, next);
+  contrastLevelSelect.addEventListener("change", async () => {
+    const level = matcher.resolveContrastLevel({ contrastLevel: contrastLevelSelect.value });
+    await chrome.storage.local.set({ contrastLevel: level });
   });
 
   addSiteForm.addEventListener("submit", async (e) => {
@@ -613,7 +606,7 @@
     if (area !== "local") return;
     if (changes.darkSites && !editingPattern) renderSites();
     if (changes.overrides) renderOverrides();
-    if (changes.autoContrast) renderPreferences();
+    if (changes.contrastLevel) renderPreferences();
   });
 
   renderPreferences();

@@ -18,7 +18,7 @@ Make sure to enable developer mode first.
 ## Features
 
 - **Dynamic CSS Engine (default):** Rewrites CSS colors and custom properties semantically without putting `filter` on `<body>`/`<html>`, so `position: fixed` sidebars and modals (e.g. YouTube navigation, language/confirmation dialogs), video embeds, fullscreen players, photos, and native emojis stay 100% intact. Works both light → dark and dark → crisp light.
-- **Auto-Contrast Guard:** Optional toggle in Popup & Options that detects hard-to-read text/links (`< 4.5:1`) and boosts lightness to WCAG AA while preserving hue.
+- **Contrast Guard (Off / AA / AAA):** Selectable in Popup & Options (default **WCAG AAA**). In Dynamic mode it finds hard-to-read text, links, and inputs and adjusts their lightness while keeping their hue: AAA targets 7:1 (4.5:1 for large text), AA targets 4.5:1 (3:1 for large text). It never lowers an element's existing contrast. Where text alone cannot reach AAA (e.g. saturated red/blue buttons), the button background is adjusted too.
 - **Zero-Flash Loading:** Registers dynamic `document_start` preload scripts so saved sites stay dark from the very first paint while loading.
 - **Flexible Site Rules, Modes & Tags:** Add or edit saved sites in Options for subdomains (`*.example.com`), paths (`/tag/*`), queries (`?tag=x`), and `#hash` fragments, choose per-site `Dynamic` or `Invert` mode, and organize sites with filterable tags.
 - **Invert Fallback Mode:** Classic `invert(100%) hue-rotate(180deg)` mode with video-player container protection, Shadow DOM media support, and React-safe native Unicode emoji preservation for canvas/PDF edge cases.

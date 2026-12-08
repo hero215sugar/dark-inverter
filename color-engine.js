@@ -86,8 +86,8 @@
     ["border-inline", "border"],
     ["border-block-color", "border"],
     ["border-inline-color", "border"],
-    ["outline", "border"],
-    ["outline-color", "border"],
+    ["outline", "ring"],
+    ["outline-color", "ring"],
     ["box-shadow", "border"],
     ["text-shadow", "border"],
     ["scrollbar-color", "border"],
@@ -102,6 +102,38 @@
   const MAX_PRELUDE_LENGTH = 2048;
   const DARK_CANVAS_RGB = { r: 19, g: 19, b: 19, a: 1 };
   const LIGHT_CANVAS_RGB = { r: 250, g: 250, b: 250, a: 1 };
+
+  // WCAG 2.2 contrast levels. SC 1.4.3 (AA) / 1.4.6 (AAA); "large" = >= 24px, or >= 18.66px at weight >= 700.
+  const CONTRAST_LEVELS = Object.freeze({
+    AA: Object.freeze({ normal: 4.5, large: 3 }),
+    AAA: Object.freeze({ normal: 7, large: 4.5 }),
+  });
+  // Stylesheet remapping cannot see font size, so it aims at the level's normal-text ratio (AA keeps the
+  // historical 5.0 safety margin). The per-element guard refines this with real font metrics.
+  const DEFAULT_TEXT_CONTRAST = 5.0;
+  const RING_CONTRAST = 3.0;
+
+  function normalizeContrastLevel(level) {
+    return level === "AA" || level === "AAA" || level === "off" ? level : "AAA";
+  }
+
+  function isLargeText(fontSizePx, fontWeight) {
+    const size = Number(fontSizePx) || 0;
+    const weight = Number(fontWeight) || 400;
+    return size >= 24 || (size >= 18.66 && weight >= 700);
+  }
+
+  /** Minimum contrast ratio for text of the given size/weight at a level ("off" -> 0). */
+  function contrastTargetFor(level, fontSizePx, fontWeight) {
+    const spec = CONTRAST_LEVELS[normalizeContrastLevel(level)];
+    if (!spec) return 0;
+    return isLargeText(fontSizePx, fontWeight) ? spec.large : spec.normal;
+  }
+
+  /** Text target used when rewriting stylesheets (no font metrics available). */
+  function stylesheetTextContrast(level) {
+    return normalizeContrastLevel(level) === "AAA" ? CONTRAST_LEVELS.AAA.normal : DEFAULT_TEXT_CONTRAST;
+  }
 
   function clamp(v, min, max) {
     return v < min ? min : v > max ? max : v;
@@ -372,11 +404,16 @@
     return fallback && fallback.ratio > originalRatio ? fallback.color : original;
   }
 
-  function transformColor(rgba, role, targetTheme) {
+  function transformColor(rgba, role, targetTheme, opts) {
     if (!rgba) return null;
     if (rgba.a === 0) return rgba;
+    // "ring" (outline / focus indicators) is foreground-like but only needs non-text contrast (WCAG 1.4.11, 3:1)
+    if (role === "ring") {
+      return transformColor(rgba, "text", targetTheme, { ...opts, textContrast: RING_CONTRAST });
+    }
     const { h, s, l } = rgbToHsl(rgba.r, rgba.g, rgba.b);
     const a = rgba.a;
+    const textTarget = (opts && opts.textContrast) || DEFAULT_TEXT_CONTRAST;
 
     if (targetTheme === "dark") {
       if (role === "bg") {
@@ -396,11 +433,12 @@
           if (s < 0.15) {
             const t = l / 0.58;
             const nextL = 0.91 - t * 0.27;
-            return { ...hslToRgb(h, s, nextL), a };
+            return ensureContrast({ ...hslToRgb(h, s, nextL), a }, DARK_CANVAS_RGB, textTarget);
           }
-          return ensureContrast(rgba, DARK_CANVAS_RGB, 5.0);
+          return ensureContrast(rgba, DARK_CANVAS_RGB, textTarget);
         }
-        return rgba;
+        // Already-light text: keep it unless it misses the level's target on the dark canvas
+        return ensureContrast(rgba, DARK_CANVAS_RGB, textTarget);
       }
       if (l > 0.45) {
         const t = (l - 0.45) / 0.55;
@@ -433,15 +471,15 @@
         if (s < 0.15) {
           const t = (l - 0.45) / 0.55;
           const nextL = 0.42 - t * 0.33;
-          return { ...hslToRgb(h, s, nextL), a };
+          return ensureContrast({ ...hslToRgb(h, s, nextL), a }, LIGHT_CANVAS_RGB, textTarget);
         }
-        return ensureContrast(rgba, LIGHT_CANVAS_RGB, 5.0);
+        return ensureContrast(rgba, LIGHT_CANVAS_RGB, textTarget);
       }
       if (l < 0.18 && s < 0.15) {
         return { r: 245, g: 245, b: 245, a };
       }
       if (s >= 0.15) {
-        return ensureContrast(rgba, LIGHT_CANVAS_RGB, 5.0);
+        return ensureContrast(rgba, LIGHT_CANVAS_RGB, textTarget);
       }
       return rgba;
     }
@@ -459,17 +497,17 @@
   const VALUE_TOKEN_RE =
     /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/g;
 
-  function transformVarFallback(varToken, role, targetTheme) {
+  function transformVarFallback(varToken, role, targetTheme, opts) {
     const inner = varToken.slice(4, -1);
     const commaIdx = inner.indexOf(",");
     if (commaIdx === -1) return varToken;
     const varName = inner.slice(0, commaIdx);
     const fallback = inner.slice(commaIdx + 1);
-    const nextFallback = transformValueColors(fallback, role, targetTheme);
+    const nextFallback = transformValueColors(fallback, role, targetTheme, opts);
     return nextFallback !== fallback ? `var(${varName},${nextFallback})` : varToken;
   }
 
-  function transformValueColors(value, role, targetTheme) {
+  function transformValueColors(value, role, targetTheme, opts) {
     if (typeof value !== "string" || !value) return value;
     let changed = false;
     const out = value.replace(VALUE_TOKEN_RE, (token) => {
@@ -479,13 +517,13 @@
         return token;
       }
       if (lower.startsWith("var(")) {
-        const nextVar = transformVarFallback(token, role, targetTheme);
+        const nextVar = transformVarFallback(token, role, targetTheme, opts);
         if (nextVar !== token) changed = true;
         return nextVar;
       }
       const parsed = parseColor(token);
       if (!parsed) return token;
-      const next = transformColor(parsed, role, targetTheme);
+      const next = transformColor(parsed, role, targetTheme, opts);
       if (!next) return token;
       const formatted = formatColor(next);
       if (formatted !== lower) changed = true;
@@ -547,7 +585,7 @@
     return "border";
   }
 
-  function transformSingleDeclaration(rawDecl, targetTheme) {
+  function transformSingleDeclaration(rawDecl, targetTheme, opts) {
     const colonIdx = rawDecl.indexOf(":");
     if (colonIdx === -1) return null;
     const prop = rawDecl.slice(0, colonIdx).trim();
@@ -568,7 +606,7 @@
       if (!sample) return null;
       const role = inferCustomPropertyRole(propLower, sample, targetTheme);
       if (!role) return null;
-      const nextVal = transformValueColors(val, role, targetTheme);
+      const nextVal = transformValueColors(val, role, targetTheme, opts);
       return nextVal !== val ? `${prop}: ${nextVal}${important};` : null;
     }
 
@@ -577,18 +615,18 @@
 
     if (propLower === "background-image") {
       if (/url\(/i.test(val) || !/gradient\(/i.test(val)) return null;
-      const nextVal = transformValueColors(val, "bg", targetTheme);
+      const nextVal = transformValueColors(val, "bg", targetTheme, opts);
       return nextVal !== val ? `background-image: ${nextVal}${important};` : null;
     }
 
     if (propLower === "background" && /url\(/i.test(val)) {
       const color = extractFirstColorFromValue(val);
       if (!color) return null;
-      const transformed = transformColor(color, "bg", targetTheme);
+      const transformed = transformColor(color, "bg", targetTheme, opts);
       return transformed ? `background-color: ${formatColor(transformed)}${important};` : null;
     }
 
-    const nextVal = transformValueColors(val, role, targetTheme);
+    const nextVal = transformValueColors(val, role, targetTheme, opts);
     return nextVal !== val ? `${propLower}: ${nextVal}${important};` : null;
   }
 
@@ -608,7 +646,7 @@
    * Parses CSS text linearly into nested rules and declarations (supporting CSS Nesting and @media/@supports/@layer/@container),
    * emitting ONLY color-transformed declarations while skipping @font-face, @keyframes, video player HUDs, and malformed preludes.
    */
-  function transformCssText(cssText, targetTheme) {
+  function transformCssText(cssText, targetTheme, opts) {
     if (typeof cssText !== "string" || !cssText.trim()) return "";
     const clean = stripCssComments(cssText);
 
@@ -643,7 +681,7 @@
         if (i >= endIdx || src[i] === ";") {
           // Declaration inside a style rule (or statement at-rule at top level)
           if (insideStyleRule && chunk) {
-            const transformed = transformSingleDeclaration(chunk, targetTheme);
+            const transformed = transformSingleDeclaration(chunk, targetTheme, opts);
             if (transformed) output.push(transformed);
           }
           if (i < endIdx && src[i] === ";") i++;
@@ -702,6 +740,11 @@
     contrastRatio,
     compositeOver,
     effectiveContrast,
+    CONTRAST_LEVELS,
+    normalizeContrastLevel,
+    isLargeText,
+    contrastTargetFor,
+    stylesheetTextContrast,
     ensureContrast,
     transformColor,
     transformValueColors,

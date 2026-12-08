@@ -18,7 +18,7 @@
     ["border-right-color", "border"],
     ["border-bottom-color", "border"],
     ["border-left-color", "border"],
-    ["outline-color", "border"],
+    ["outline-color", "ring"],
     ["fill", "text"],
     ["stroke", "border"],
   ];
@@ -38,9 +38,9 @@
       return [
         'html[data-dark-inverter-dynamic="light"] { background-color: #fafafa; color: #171717; color-scheme: light; }',
         ':where(html[data-dark-inverter-dynamic="light"] body) { background-color: #fafafa; color: #171717; }',
-        ':where(html[data-dark-inverter-dynamic="light"] a) { color: #1a56db; }',
+        ':where(html[data-dark-inverter-dynamic="light"] a) { color: #174bbe; }',
         ':where(html[data-dark-inverter-dynamic="light"] input, html[data-dark-inverter-dynamic="light"] textarea, html[data-dark-inverter-dynamic="light"] select) { background-color: #ffffff; color: #171717; caret-color: #171717; border-color: #cccccc; }',
-        ':where(html[data-dark-inverter-dynamic="light"] input::placeholder, html[data-dark-inverter-dynamic="light"] textarea::placeholder) { color: #666666; opacity: 1; }',
+        ':where(html[data-dark-inverter-dynamic="light"] input::placeholder, html[data-dark-inverter-dynamic="light"] textarea::placeholder) { color: #575757; opacity: 1; }',
       ].join("\n");
     }
     return [
@@ -49,7 +49,7 @@
       ':where(html[data-dark-inverter-dynamic="dark"] body) { background-color: #131313; color: #e4e4e4; }',
       ':where(html[data-dark-inverter-dynamic="dark"] a) { color: #7cb4ff; }',
       ':where(html[data-dark-inverter-dynamic="dark"] input, html[data-dark-inverter-dynamic="dark"] textarea, html[data-dark-inverter-dynamic="dark"] select) { background-color: #1e1e1e; color: #e4e4e4; caret-color: #e4e4e4; border-color: #3a3a3a; }',
-      ':where(html[data-dark-inverter-dynamic="dark"] input::placeholder, html[data-dark-inverter-dynamic="dark"] textarea::placeholder) { color: #9a9a9a; opacity: 1; }',
+      ':where(html[data-dark-inverter-dynamic="dark"] input::placeholder, html[data-dark-inverter-dynamic="dark"] textarea::placeholder) { color: #ababab; opacity: 1; }',
     ].join("\n");
   }
 
@@ -92,7 +92,8 @@
     let active = false;
     let targetTheme = "dark";
     let themeDetectedWithBody = false;
-    let autoContrastEnabled = true;
+    let contrastLevel = "AAA"; // "off" | "AA" | "AAA"
+    let sheetTextContrast = 7;
     let runId = 0;
 
     let baseStyleEl = null;
@@ -100,6 +101,33 @@
     const injectedShadowStyles = new Set(); // <style> inside shadow roots
     const savedInlineProps = new Map(); // Element -> Map<prop, { hadVal, value, priority }>
     const savedContrastColors = new Map(); // Element -> { hadColor, value, priority }
+
+    function isGuardOn() {
+      return contrastLevel !== "off";
+    }
+
+    function cssOpts() {
+      return { textContrast: sheetTextContrast };
+    }
+
+    /** Applies a new contrast level; returns true when already-rewritten stylesheets must be regenerated. */
+    function setContrastLevel(level) {
+      contrastLevel = colorEngine.normalizeContrastLevel(level);
+      const nextSheet = colorEngine.stylesheetTextContrast(contrastLevel);
+      const changed = nextSheet !== sheetTextContrast;
+      sheetTextContrast = nextSheet;
+      return changed;
+    }
+
+    function invalidateProcessedSources() {
+      for (const entry of processedSources.values()) {
+        if (entry) {
+          entry.raw = undefined;
+          entry.loaded = false;
+          entry.inFlightHref = null;
+        }
+      }
+    }
 
     function isOwnStyle(el) {
       return (
@@ -294,7 +322,7 @@
         }
         const prev = processedSources.get(s);
         if (prev && prev.raw === raw) continue;
-        const transformed = colorEngine.transformCssText(raw, targetTheme);
+        const transformed = colorEngine.transformCssText(raw, targetTheme, cssOpts());
         upsertTransformedStyle(s, transformed, fallbackContainer, isShadow);
         const entry = processedSources.get(s);
         if (entry) entry.raw = raw;
@@ -313,7 +341,7 @@
 
         const access = inspectSheetAccess(link);
         if (access.state === "readable") {
-          const transformed = colorEngine.transformCssText(access.css, targetTheme);
+          const transformed = colorEngine.transformCssText(access.css, targetTheme, cssOpts());
           upsertTransformedStyle(link, transformed, fallbackContainer, isShadow);
           const entry = processedSources.get(link) || {};
           entry.href = href;
@@ -345,7 +373,7 @@
                 const entry = processedSources.get(link) || {};
                 entry.inFlightHref = null;
                 if (res && res.ok && typeof res.css === "string") {
-                  const transformed = colorEngine.transformCssText(res.css, targetTheme);
+                  const transformed = colorEngine.transformCssText(res.css, targetTheme, cssOpts());
                   upsertTransformedStyle(link, transformed, fallbackContainer, isShadow);
                   const updated = processedSources.get(link) || entry;
                   updated.href = href;
@@ -376,7 +404,7 @@
             .join("\n");
           const prev = processedSources.get(root);
           if (adoptedCss && (!prev || prev.raw !== adoptedCss)) {
-            const transformed = colorEngine.transformCssText(adoptedCss, targetTheme);
+            const transformed = colorEngine.transformCssText(adoptedCss, targetTheme, cssOpts());
             upsertTransformedStyle(root, transformed, fallbackContainer, true);
             const entry = processedSources.get(root);
             if (entry) entry.raw = adoptedCss;
@@ -446,7 +474,7 @@
         for (const [prop, role] of INLINE_COLOR_PROPS) {
           const val = el.style.getPropertyValue(prop);
           if (!val) continue;
-          const next = colorEngine.transformValueColors(val, role, targetTheme);
+          const next = colorEngine.transformValueColors(val, role, targetTheme, cssOpts());
           if (next !== val) {
             const priority =
               typeof el.style.getPropertyPriority === "function"
@@ -530,11 +558,11 @@
     }
 
     /**
-     * Two-phase (pure read pass -> batched write pass) WCAG AA auto-contrast pass
+     * Two-phase (pure read pass -> batched write pass) WCAG auto-contrast pass (AA or AAA, size-aware)
      * to prevent forced synchronous layout thrashing.
      */
     function runAutoContrast(root) {
-      if (!active || !autoContrastEnabled || !root) return;
+      if (!active || !isGuardOn() || !root) return;
 
       const candidates = [];
       if (root.nodeType === 1 && typeof root.matches === "function" && root.matches(CONTRAST_TARGET_SELECTOR)) {
@@ -572,23 +600,52 @@
         checked++;
         const bg = getEffectiveBackground(el);
         if (!bg) continue;
+        // WCAG 1.4.3 / 1.4.6: large text (>= 24px, or >= 18.66px bold) has a lower threshold
+        const target = colorEngine.contrastTargetFor(contrastLevel, parseFloat(cs.fontSize), parseInt(cs.fontWeight, 10));
         // Measure translucent text as rendered (composited over its background)
         const ratio = colorEngine.effectiveContrast(fg, bg);
-        if (ratio >= 4.5) continue;
+        if (ratio >= target) continue;
 
-        const fixed = colorEngine.ensureContrast(fg, bg, 4.5);
-        if (colorEngine.effectiveContrast(fixed, bg) <= ratio) continue; // never make it worse
-        pendingWrites.push({ el, isInput, formatted: colorEngine.formatColor(fixed) });
+        const fixed = colorEngine.ensureContrast(fg, bg, target);
+        const fixedRatio = colorEngine.effectiveContrast(fixed, bg);
+        let formattedBg = null;
+        if (fixedRatio < target) {
+          // Unreachable by recoloring text alone (backgrounds with luminance ~0.10-0.30, e.g. saturated
+          // red/blue buttons at AAA). If the element paints its own opaque background, nudge that
+          // background's lightness (same hue) until the recolored text meets the target.
+          const ownBg = colorEngine.parseColor(cs.backgroundColor);
+          if (ownBg && ownBg.a >= 0.99 && !isInput) {
+            const nudged = colorEngine.ensureContrast(ownBg, colorEngine.compositeOver(fixed, ownBg), target);
+            const textOnNudged = colorEngine.ensureContrast(fg, nudged, target);
+            if (colorEngine.effectiveContrast(textOnNudged, nudged) >= target) {
+              formattedBg = colorEngine.formatColor(nudged);
+              pendingWrites.push({ el, isInput, formatted: colorEngine.formatColor(textOnNudged), formattedBg });
+              continue;
+            }
+          }
+        }
+        if (fixedRatio <= ratio) continue; // never make it worse
+        pendingWrites.push({ el, isInput, formatted: colorEngine.formatColor(fixed), formattedBg });
       }
 
       // Batched WRITE phase
-      for (const { el, isInput, formatted } of pendingWrites) {
+      for (const { el, isInput, formatted, formattedBg } of pendingWrites) {
         const propsToSet = isInput
           ? ["color", "-webkit-text-fill-color", "caret-color"]
           : ["color"];
-        if (!savedContrastColors.has(el)) {
+        const allProps = formattedBg ? [...propsToSet, "background-color"] : propsToSet;
+        const existingSnapshot = savedContrastColors.get(el);
+        if (existingSnapshot && formattedBg && !existingSnapshot["background-color"]) {
+          const prevVal = el.style.getPropertyValue("background-color");
+          existingSnapshot["background-color"] = {
+            hadVal: Boolean(prevVal),
+            value: prevVal,
+            priority: el.style.getPropertyPriority("background-color"),
+          };
+        }
+        if (!existingSnapshot) {
           const snapshot = {};
-          for (const prop of propsToSet) {
+          for (const prop of allProps) {
             const prevVal = el.style.getPropertyValue(prop);
             const prevPri =
               typeof el.style.getPropertyPriority === "function"
@@ -601,13 +658,14 @@
         for (const prop of propsToSet) {
           el.style.setProperty(prop, formatted, "important");
         }
+        if (formattedBg) el.style.setProperty("background-color", formattedBg, "important");
         el.setAttribute("data-dark-inverter-contrast", "1");
       }
     }
 
-    async function enable({ autoContrast = true } = {}) {
+    async function enable({ contrastLevel: level = "AAA" } = {}) {
       const myRunId = ++runId;
-      autoContrastEnabled = Boolean(autoContrast);
+      if (setContrastLevel(level)) invalidateProcessedSources();
 
       if (!active) {
         targetTheme = detectTargetTheme();
@@ -625,7 +683,7 @@
       if (d.body) {
         restoreProtectedElements();
         rewriteInlineStyles(d.body);
-        if (autoContrastEnabled) {
+        if (isGuardOn()) {
           runAutoContrast(d.body);
         } else {
           restoreContrastFixes();
@@ -634,13 +692,25 @@
     }
 
     async function refresh({
-      autoContrast = autoContrastEnabled,
+      contrastLevel: level = contrastLevel,
       redetectTheme = false,
       rescanStylesheets = true,
       roots = null,
     } = {}) {
       if (!active) return;
-      autoContrastEnabled = Boolean(autoContrast);
+      const prevLevel = contrastLevel;
+      if (setContrastLevel(level)) {
+        // Stylesheet text targets changed (AA <-> AAA): regenerate rewritten sheets and inline colors
+        runId++;
+        invalidateProcessedSources();
+        restoreInlineStyles();
+        rescanStylesheets = true;
+        roots = null;
+      }
+      if (prevLevel !== contrastLevel) {
+        restoreContrastFixes();
+        roots = null;
+      }
 
       if (d.body && (redetectTheme || !themeDetectedWithBody)) {
         const nextTheme = detectTargetTheme();
@@ -651,13 +721,7 @@
             d.documentElement.setAttribute("data-dark-inverter-dynamic", targetTheme);
           }
           ensureBaseStyle();
-          for (const entry of processedSources.values()) {
-            if (entry) {
-              entry.raw = undefined;
-              entry.loaded = false;
-              entry.inFlightHref = null;
-            }
-          }
+          invalidateProcessedSources();
           restoreContrastFixes();
           restoreInlineStyles();
           rescanStylesheets = true;
@@ -676,7 +740,7 @@
       for (const r of targetRoots) {
         rewriteInlineStyles(r);
       }
-      if (autoContrastEnabled) {
+      if (isGuardOn()) {
         for (const r of targetRoots) {
           runAutoContrast(r);
         }
@@ -691,7 +755,7 @@
       await processStylesheetsInRoot(shadowRoot, myRunId, true);
       if (myRunId !== runId || !active) return;
       rewriteInlineStyles(shadowRoot);
-      if (autoContrastEnabled) {
+      if (isGuardOn()) {
         runAutoContrast(shadowRoot);
       }
     }
@@ -727,6 +791,7 @@
       restoreContrastFixes,
       disable,
       getTargetTheme: () => targetTheme,
+      getContrastLevel: () => contrastLevel,
       isActive: () => active,
     };
   }

@@ -116,6 +116,7 @@
     color: #fff;
   }
   .mode-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .contrast-group { grid-template-columns: 1fr 1fr 1fr; }
 
   .rule-info {
     width: 100%;
@@ -172,16 +173,11 @@
     <button id="modeInvert" class="mode-btn" type="button" aria-pressed="false">Invert</button>
   </div>
 
-  <div class="row">
-    <span class="sub-label" id="contrastLabel">Auto-contrast</span>
-    <button
-      id="autoContrast"
-      class="toggle sm on"
-      type="button"
-      role="switch"
-      aria-checked="true"
-      aria-labelledby="contrastLabel"
-    ></button>
+  <span class="sub-label" id="contrastLabel">Contrast guard (Dynamic mode)</span>
+  <div class="mode-group contrast-group" role="group" aria-labelledby="contrastLabel">
+    <button id="contrastOff" class="mode-btn" type="button" aria-pressed="false" title="Do not adjust text contrast">Off</button>
+    <button id="contrastAA" class="mode-btn" type="button" aria-pressed="false" title="WCAG AA: 4.5:1 text, 3:1 large text">AA</button>
+    <button id="contrastAAA" class="mode-btn" type="button" aria-pressed="true" title="WCAG AAA: 7:1 text, 4.5:1 large text">AAA</button>
   </div>
 
   <div id="ruleInfo" class="rule-info" hidden></div>

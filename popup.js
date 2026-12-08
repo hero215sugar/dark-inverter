@@ -1,4 +1,4 @@
-// popup.js — Extension action popup for toggling site dark mode, switching Dynamic/Invert mode, Auto-Contrast, and element picker.
+// popup.js — Extension action popup for toggling site dark mode, switching Dynamic/Invert mode, contrast level (Off/AA/AAA), and element picker.
 (function () {
   "use strict";
 
@@ -6,7 +6,11 @@
   const toggleBtn = document.getElementById("toggle");
   const modeDynamicBtn = document.getElementById("modeDynamic");
   const modeInvertBtn = document.getElementById("modeInvert");
-  const autoContrastBtn = document.getElementById("autoContrast");
+  const contrastBtns = {
+    off: document.getElementById("contrastOff"),
+    AA: document.getElementById("contrastAA"),
+    AAA: document.getElementById("contrastAAA"),
+  };
   const pickBtn = document.getElementById("pick");
   const manageBtn = document.getElementById("manage");
   const ruleInfoEl = document.getElementById("ruleInfo");
@@ -22,6 +26,12 @@
     selectedMode = matcher.normalizeMode(mode);
     modeDynamicBtn.setAttribute("aria-pressed", selectedMode === "dynamic" ? "true" : "false");
     modeInvertBtn.setAttribute("aria-pressed", selectedMode === "invert" ? "true" : "false");
+  }
+
+  function setContrastVisual(level) {
+    for (const [key, btn] of Object.entries(contrastBtns)) {
+      btn.setAttribute("aria-pressed", key === level ? "true" : "false");
+    }
   }
 
   function setRuleHint(text) {
@@ -40,11 +50,9 @@
   }
 
   async function refreshState() {
-    const { darkSites = [], autoContrast = true } = await chrome.storage.local.get([
-      "darkSites",
-      "autoContrast",
-    ]);
-    setSwitchVisual(autoContrastBtn, autoContrast !== false);
+    const stored = await chrome.storage.local.get(["darkSites", "contrastLevel", "autoContrast"]);
+    const darkSites = stored.darkSites || [];
+    setContrastVisual(matcher.resolveContrastLevel(stored));
 
     const tab = await getActiveTab();
     if (!tab?.url || !matcher.isHttpUrl(tab.url)) {
@@ -113,12 +121,12 @@
   modeDynamicBtn.addEventListener("click", () => onSelectMode("dynamic"));
   modeInvertBtn.addEventListener("click", () => onSelectMode("invert"));
 
-  autoContrastBtn.addEventListener("click", async () => {
-    const { autoContrast = true } = await chrome.storage.local.get("autoContrast");
-    const next = !(autoContrast !== false);
-    await chrome.storage.local.set({ autoContrast: next });
-    setSwitchVisual(autoContrastBtn, next);
-  });
+  for (const [level, btn] of Object.entries(contrastBtns)) {
+    btn.addEventListener("click", async () => {
+      setContrastVisual(level);
+      await chrome.storage.local.set({ contrastLevel: level });
+    });
+  }
 
   pickBtn.addEventListener("click", async () => {
     const tab = await getActiveTab();

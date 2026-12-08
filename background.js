@@ -307,7 +307,23 @@ async function toggleDarkForTab(tab) {
   await chrome.storage.local.set({ darkSites: updated });
 }
 
+// v2.2: boolean `autoContrast` became `contrastLevel` ("off" | "AA" | "AAA", default "AAA")
+async function migrateSettings() {
+  try {
+    const stored = await chrome.storage.local.get(["contrastLevel", "autoContrast"]);
+    if (stored.contrastLevel === undefined) {
+      await chrome.storage.local.set({ contrastLevel: matcher.resolveContrastLevel(stored) });
+    }
+    if (stored.autoContrast !== undefined) {
+      await chrome.storage.local.remove("autoContrast");
+    }
+  } catch (err) {
+    console.warn("[Dark Inverter] Settings migration failed:", err);
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
+  await migrateSettings();
   await queueSyncContentScripts();
   await syncAllTabs();
 });
@@ -340,7 +356,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== "local") return;
-  if (!changes.darkSites && !changes.overrides && !changes.autoContrast) return;
+  if (!changes.darkSites && !changes.overrides && !changes.contrastLevel) return;
   if (changes.darkSites) {
     await queueSyncContentScripts();
   }

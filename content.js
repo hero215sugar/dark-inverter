@@ -26,7 +26,7 @@
 
   let currentMode = "off"; // "off" | "dynamic" | "invert"
   let currentOverrides = [];
-  let autoContrastEnabled = true;
+  let contrastLevel = "AAA"; // "off" | "AA" | "AAA"
   let lastUrl = location.href;
 
   // Invert-mode state
@@ -496,7 +496,7 @@
   }
 
   function onDynamicFocusIn(e) {
-    if (currentMode !== "dynamic" || !dynamicEngine || !autoContrastEnabled) return;
+    if (currentMode !== "dynamic" || !dynamicEngine || contrastLevel === "off") return;
     const el = e.target;
     if (!el || el.nodeType !== 1) return;
     const tag = el.tagName;
@@ -547,7 +547,7 @@
       if (currentOverrides.length > 0) applyOverrides();
       dynamicEngine
         .refresh({
-          autoContrast: autoContrastEnabled,
+          contrastLevel,
           rescanStylesheets,
           roots: roots.length > 0 ? roots : undefined,
         })
@@ -596,7 +596,7 @@
       return;
     }
     applyOverrides();
-    await dynamicEngine.enable({ autoContrast: autoContrastEnabled });
+    await dynamicEngine.enable({ contrastLevel });
     if (currentMode !== "dynamic") return;
     if (document.body) {
       scanDynamicShadowRoots(document.body);
@@ -635,9 +635,9 @@
     }
   }
 
-  async function applyMode(nextMode, overrides, autoContrast) {
+  async function applyMode(nextMode, overrides, level) {
     currentOverrides = Array.isArray(overrides) ? overrides : [];
-    autoContrastEnabled = autoContrast !== false;
+    contrastLevel = level === "off" || level === "AA" ? level : "AAA";
 
     const targetMode = nextMode === "invert" ? "invert" : nextMode === "dynamic" ? "dynamic" : "off";
 
@@ -664,7 +664,7 @@
 
     if (currentMode === "dynamic" && dynamicEngine) {
       applyOverrides();
-      await dynamicEngine.refresh({ autoContrast: autoContrastEnabled });
+      await dynamicEngine.refresh({ contrastLevel });
     } else if (currentMode === "invert" && document.body) {
       applyOverrides();
     }
@@ -691,16 +691,19 @@
 
   async function syncFromStorage() {
     try {
-      const {
-        darkSites = [],
-        overrides = {},
-        autoContrast = true,
-      } = await chrome.storage.local.get(["darkSites", "overrides", "autoContrast"]);
+      const stored = await chrome.storage.local.get([
+        "darkSites",
+        "overrides",
+        "contrastLevel",
+        "autoContrast",
+      ]);
+      const darkSites = stored.darkSites || [];
+      const overrides = stored.overrides || {};
       const href = location.href;
       lastUrl = href;
       const mode = matcher.resolveSiteMode(darkSites, href);
       const siteOverrides = collectMatchingOverrides(overrides, href, location.origin);
-      await applyMode(mode || "off", siteOverrides, autoContrast);
+      await applyMode(mode || "off", siteOverrides, matcher.resolveContrastLevel(stored));
     } catch {
       clearPreloadShield();
     }
@@ -727,7 +730,7 @@
         } else if (currentMode === "dynamic" && dynamicEngine) {
           applyOverrides();
           dynamicEngine
-            .refresh({ autoContrast: autoContrastEnabled, redetectTheme: true })
+            .refresh({ contrastLevel, redetectTheme: true })
             .then(() => {
               clearPreloadShield();
               if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
@@ -748,7 +751,7 @@
       } else if (currentMode === "dynamic" && dynamicEngine) {
         applyOverrides();
         dynamicEngine
-          .refresh({ autoContrast: autoContrastEnabled, redetectTheme: true })
+          .refresh({ contrastLevel, redetectTheme: true })
           .then(() => {
             clearPreloadShield();
             if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
