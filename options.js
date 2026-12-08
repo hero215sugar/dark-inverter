@@ -4,6 +4,7 @@
 
   const matcher = globalThis.DarkInverterMatcher;
   const contrastLevelSelect = document.getElementById("contrastLevelSelect");
+  const smartIconsToggle = document.getElementById("smartIconsToggle");
   const addSiteForm = document.getElementById("addSiteForm");
   const newPatternInput = document.getElementById("newPattern");
   const newTagsInput = document.getElementById("newTags");
@@ -377,8 +378,11 @@
   }
 
   async function renderPreferences() {
-    const stored = await chrome.storage.local.get(["contrastLevel", "autoContrast"]);
+    const stored = await chrome.storage.local.get(["contrastLevel", "autoContrast", "smartIcons"]);
     contrastLevelSelect.value = matcher.resolveContrastLevel(stored);
+    const iconsOn = stored.smartIcons !== false;
+    smartIconsToggle.classList.toggle("on", iconsOn);
+    smartIconsToggle.setAttribute("aria-checked", iconsOn ? "true" : "false");
   }
 
   async function renderSites() {
@@ -541,6 +545,11 @@
     await chrome.storage.local.set({ contrastLevel: level });
   });
 
+  smartIconsToggle.addEventListener("click", async () => {
+    const next = smartIconsToggle.getAttribute("aria-checked") !== "true";
+    await chrome.storage.local.set({ smartIcons: next });
+  });
+
   addSiteForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     resetClearAllArm();
@@ -634,7 +643,7 @@
     if (area !== "local") return;
     if (changes.darkSites && !editingPattern) renderSites();
     if (changes.overrides) renderOverrides();
-    if (changes.contrastLevel) renderPreferences();
+    if (changes.contrastLevel || changes.smartIcons) renderPreferences();
   });
 
   renderPreferences();

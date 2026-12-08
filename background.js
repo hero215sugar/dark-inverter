@@ -15,6 +15,7 @@ const CONTENT_JS_FILES = [
   "color-engine.js",
   "dom-processor.js",
   "dynamic-engine.js",
+  "icon-classifier.js",
   "content.js",
 ];
 
@@ -23,6 +24,15 @@ const MAX_CSS_BYTES = 1_500_000;
 const CSS_FETCH_TIMEOUT_MS = 5000;
 
 const cssCache = new Map();
+
+// Smart icon inversion: small images are fetched (no cookies) only so the content script can sample
+// their pixels; bytes are never injected into the page.
+const MAX_IMAGE_BYTES = 512_000;
+const IMAGE_FETCH_TIMEOUT_MS = 5000;
+const IMAGE_TYPES = new Set([
+  "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
+  "image/x-icon", "image/vnd.microsoft.icon", "image/svg+xml",
+]);
 let registrationQueue = Promise.resolve();
 
 async function unregisterExistingIds(ids) {
@@ -202,6 +212,82 @@ async function readBoundedText(res, maxBytes, controller) {
   return text.length > maxBytes ? null : text;
 }
 
+async function readBoundedBytes(res, maxBytes, controller) {
+  const reader = res.body && typeof res.body.getReader === "function" ? res.body.getReader() : null;
+  if (!reader) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return buf.byteLength > maxBytes ? null : buf;
+  }
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { reader.cancel(); } catch {}
+      if (controller) controller.abort();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function bytesToBase64(bytes) {
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
+}
+
+/** Same SSRF guards as fetchExternalStylesheet: http(s) only, no private/loopback targets before or
+ *  after redirects, no cookies, image MIME allowlist, streamed size cap. */
+async function fetchImageForClassification(url, tabUrl) {
+  if (!isFetchTargetAllowed(url, tabUrl)) {
+    return { ok: false, error: "Blocked image URL." };
+  }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS) : null;
+  try {
+    const res = await fetch(url, {
+      credentials: "omit",
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    if (res.url && !isFetchTargetAllowed(res.url, tabUrl)) {
+      return { ok: false, error: "Blocked redirected image URL." };
+    }
+    const contentType = res.headers && typeof res.headers.get === "function"
+      ? (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase()
+      : "";
+    if (!IMAGE_TYPES.has(contentType)) {
+      return { ok: false, error: "Response is not a supported image." };
+    }
+    const contentLength = res.headers && typeof res.headers.get === "function"
+      ? Number(res.headers.get("content-length") || "0")
+      : 0;
+    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+      return { ok: false, error: "Image exceeds size limit." };
+    }
+    const bytes = await readBoundedBytes(res, MAX_IMAGE_BYTES, controller);
+    if (bytes === null) return { ok: false, error: "Image exceeds size limit." };
+    return { ok: true, type: contentType, data: bytesToBase64(bytes) };
+  } catch (err) {
+    return { ok: false, error: err?.message || "Fetch failed." };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function fetchExternalStylesheet(url, tabUrl) {
   if (!isFetchTargetAllowed(url, tabUrl)) {
     return { ok: false, error: "Blocked stylesheet URL." };
@@ -375,7 +461,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== "local") return;
-  if (!changes.darkSites && !changes.overrides && !changes.contrastLevel) return;
+  if (!changes.darkSites && !changes.overrides && !changes.contrastLevel && !changes.smartIcons) return;
   if (changes.darkSites) {
     await queueSyncContentScripts();
   }
@@ -407,6 +493,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       const res = await fetchExternalStylesheet(msg.url, sender.tab.url);
       sendResponse(res);
+    })();
+    return true;
+  }
+
+  if (msg?.type === "fetch-image") {
+    if (sender.frameId !== undefined && sender.frameId !== 0) {
+      sendResponse({ ok: false, error: "Image fetch is only allowed from the top frame." });
+      return false;
+    }
+    if (!matcher.isHttpUrl(sender.tab?.url) || !matcher.isHttpUrl(msg.url)) {
+      sendResponse({ ok: false, error: "Invalid image fetch URL." });
+      return false;
+    }
+    (async () => {
+      const { darkSites = [], smartIcons } = await chrome.storage.local.get(["darkSites", "smartIcons"]);
+      const siteMode = matcher.resolveSiteMode(darkSites, sender.tab.url);
+      if ((siteMode !== "dynamic" && siteMode !== "light") || smartIcons === false) {
+        sendResponse({ ok: false, error: "Smart icons are not enabled for this tab." });
+        return;
+      }
+      sendResponse(await fetchImageForClassification(msg.url, sender.tab.url));
     })();
     return true;
   }

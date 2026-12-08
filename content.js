@@ -11,6 +11,7 @@
   const colorEngine = globalThis.DarkInverterColor;
   const dynamicApi = globalThis.DarkInverterDynamic;
   const siteFixesApi = globalThis.DarkInverterSiteFixes;
+  const iconsApi = globalThis.DarkInverterIcons;
   if (!matcher || !dom) return;
 
   const NON_VISUAL_TAGS = new Set([
@@ -32,6 +33,7 @@
   let siteDetect = true; // skip pages that already have the wanted theme
   let hintSelectors = []; // bundled per-site "page is dark" hints
   let currentSiteFixes = null; // merged site-fixes.js entries for this URL
+  let smartIcons = true; // "Smart icon inversion" option
   let siteFixStyleEl = null;
   let invertSkipped = false;
   let themeObserver = null;
@@ -61,7 +63,7 @@
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ["class", "style", "hidden", "open", "fill", "stroke", "stop-color", "flood-color"],
+    attributeFilter: ["class", "style", "hidden", "open", "src", "fill", "stroke", "stop-color", "flood-color"],
   };
   // Attribute/text churn (hover classes, clocks, carousels) is rate limited: after this many
   // re-check batches inside the window, attribute changes are ignored until it ends, then one
@@ -100,6 +102,42 @@
             }),
         })
       : null;
+
+  const iconClassifier =
+    iconsApi && dynamicEngine && colorEngine
+      ? iconsApi.createIconClassifier({
+          doc: document,
+          getCS: (el) => getComputedStyle(el),
+          parseColor: colorEngine.parseColor,
+          isProtected: (el) => dynamicEngine.isProtectedElement(el),
+          fetchImage: (url) =>
+            new Promise((resolve) => {
+              try {
+                chrome.runtime.sendMessage({ type: "fetch-image", url }, (res) => {
+                  if (chrome.runtime.lastError) resolve({ ok: false });
+                  else resolve(res || { ok: false });
+                });
+              } catch {
+                resolve({ ok: false });
+              }
+            }),
+        })
+      : null;
+
+  /** Keeps the icon classifier in step with the mode/theme/option, then queues root (if any). */
+  function syncIcons(root) {
+    if (!iconClassifier) return;
+    iconClassifier.setState({
+      enabled: currentMode === "dynamic" && smartIcons,
+      theme: dynamicEngine ? dynamicEngine.getTargetTheme() : "skip",
+    });
+    if (root) iconClassifier.scan(root);
+  }
+
+  function rescanDynamicDocument() {
+    scanDynamicShadowRoots(document.body);
+    syncIcons(document.body);
+  }
 
   // Dynamic-mode element override style. Invert mode's override rules live in dark-mode.css
   // (scoped to html[data-dark-inverter="on"]), so these rules are scoped to Dynamic mode only.
@@ -550,7 +588,7 @@
         dynamicEngine.redetect().then((changed) => {
           if (!changed) return;
           clearPreloadShield();
-          if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
+          if (currentMode === "dynamic" && document.body) rescanDynamicDocument();
         });
       } else if (currentMode === "invert") {
         updateInvertSourceTheme();
@@ -635,6 +673,7 @@
     }
     clearOverrides();
     removeOverrideStyle();
+    if (iconClassifier) iconClassifier.setState({ enabled: false });
     if (dynamicEngine) dynamicEngine.disable();
   }
 
@@ -654,6 +693,7 @@
     const visit = (sr) => {
       dynamicEngine.processShadowRoot(sr);
       observeDynamicRoot(sr);
+      if (iconClassifier) iconClassifier.scan(sr);
       scanDynamicShadowRoots(sr, depth + 1);
     };
     if (root.nodeType === Node.ELEMENT_NODE) {
@@ -757,8 +797,11 @@
         })
         .then(() => {
           if (currentMode !== "dynamic") return;
+          syncIcons(null);
           for (const r of roots) {
-            if (r.isConnected) scanDynamicShadowRoots(r);
+            if (!r.isConnected) continue;
+            scanDynamicShadowRoots(r);
+            if (iconClassifier) iconClassifier.scan(r);
           }
         });
     }, 120);
@@ -854,8 +897,9 @@
     });
     if (currentMode !== "dynamic") return;
     startDynamicObserver();
+    syncIcons(null);
     if (document.body) {
-      scanDynamicShadowRoots(document.body);
+      rescanDynamicDocument();
       clearPreloadShield();
     }
     if (typeof document.addEventListener === "function") {
@@ -943,6 +987,7 @@
         hints: hintSelectors,
       });
       clearPreloadShield();
+      if (currentMode === "dynamic" && document.body) syncIcons(document.body);
     } else if (currentMode === "invert") {
       if (prevDetect !== siteDetect || prevSiteMode !== siteMode) updateInvertSourceTheme();
       if (document.body) applyOverrides();
@@ -975,7 +1020,9 @@
         "overrides",
         "contrastLevel",
         "autoContrast",
+        "smartIcons",
       ]);
+      smartIcons = stored.smartIcons !== false;
       const darkSites = stored.darkSites || [];
       const overrides = stored.overrides || {};
       const href = location.href;
@@ -1021,7 +1068,7 @@
             .refresh({ contrastLevel, redetectTheme: true })
             .then(() => {
               clearPreloadShield();
-              if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
+              if (currentMode === "dynamic" && document.body) rescanDynamicDocument();
             });
         }
       },
@@ -1042,7 +1089,7 @@
           .refresh({ contrastLevel, redetectTheme: true })
           .then(() => {
             clearPreloadShield();
-            if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
+            if (currentMode === "dynamic" && document.body) rescanDynamicDocument();
           });
       }
     },

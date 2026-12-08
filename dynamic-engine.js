@@ -1383,6 +1383,7 @@
       redetect,
       checkSheetChanges,
       isOwnStyleState,
+      isProtectedElement,
       setSiteFixes,
       processShadowRoot,
       runAutoContrast,
