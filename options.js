@@ -1,22 +1,14 @@
-<<<<<<< HEAD
 // options.js — XSS-safe settings page supporting Dynamic/Invert modes, contrast level (Off/AA/AAA), subdomain/path/query/hash URL patterns, tags, exclude paths, inline editing, and element overrides.
-=======
-// options.js — XSS-safe settings page supporting Dynamic/Invert modes, per-site Auto-Contrast (Off/AA/AAA), subdomain/path/query/hash URL patterns, tags, exclude paths, inline editing, and element overrides.
->>>>>>> ce7813f (Your message here)
 (function () {
   "use strict";
 
   const matcher = globalThis.DarkInverterMatcher;
-<<<<<<< HEAD
   const contrastLevelSelect = document.getElementById("contrastLevelSelect");
   const smartIconsToggle = document.getElementById("smartIconsToggle");
-=======
->>>>>>> ce7813f (Your message here)
   const addSiteForm = document.getElementById("addSiteForm");
   const newPatternInput = document.getElementById("newPattern");
   const newTagsInput = document.getElementById("newTags");
   const newModeSelect = document.getElementById("newMode");
-  const newContrastSelect = document.getElementById("newContrast");
   const newExcludesInput = document.getElementById("newExcludes");
   const addErrorEl = document.getElementById("addError");
   const tagFilterEl = document.getElementById("tagFilter");
@@ -170,29 +162,12 @@
     modeSelect.value = matcher.normalizeMode(site.mode);
     modeWrap.appendChild(modeSelect);
 
-    const contrastWrap = document.createElement("div");
-    contrastWrap.className = "input-mode";
-    const contrastSelect = document.createElement("select");
-    contrastSelect.setAttribute("aria-label", "Edit contrast level");
-    for (const [val, label] of [
-      ["off", "Off"],
-      ["aa", "AA"],
-      ["aaa", "AAA"],
-    ]) {
-      const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = label;
-      contrastSelect.appendChild(opt);
-    }
-    contrastSelect.value = site.contrast || "aa";
-    contrastWrap.appendChild(contrastSelect);
-
     row.appendChild(patternWrap);
     row.appendChild(tagsWrap);
     row.appendChild(modeWrap);
-    row.appendChild(contrastWrap);
     form.appendChild(row);
 
+    // Excludes row
     const excludesRow = document.createElement("div");
     excludesRow.className = "form-row";
     excludesRow.style.marginTop = "8px";
@@ -201,8 +176,8 @@
     const excludesInput = document.createElement("input");
     excludesInput.type = "text";
     excludesInput.value = (site.excludes || []).join(", ");
-    excludesInput.placeholder = "Exclude (e.g. /private/*, admin.example.com, ?page=2)";
-    excludesInput.setAttribute("aria-label", "Edit exclude patterns");
+    excludesInput.placeholder = "Exclude paths (e.g. /private/*, /admin/*)";
+    excludesInput.setAttribute("aria-label", "Edit exclude paths");
     excludesWrap.appendChild(excludesInput);
     excludesRow.appendChild(excludesWrap);
     form.appendChild(excludesRow);
@@ -338,7 +313,6 @@
 
       const nextTags = matcher.normalizeTags(tagsInput.value);
       const nextMode = matcher.normalizeMode(modeSelect.value);
-      const nextContrast = contrastSelect.value;
       const nextExcludes = parseExcludes(excludesInput.value);
       const { darkSites = [] } = await chrome.storage.local.get("darkSites");
       const normalized = matcher.normalizeSites(darkSites);
@@ -352,7 +326,6 @@
         return;
       }
 
-<<<<<<< HEAD
       const nextContrast =
         claritySelect.value === "global"
           ? null
@@ -368,9 +341,6 @@
         contrast: nextContrast,
         excludes: nextExcludes,
       };
-=======
-      const nextEntry = { pattern: parsed.normalized, tags: nextTags, mode: nextMode, contrast: nextContrast, excludes: nextExcludes };
->>>>>>> ce7813f (Your message here)
       const idx = normalized.findIndex((s) => s.pattern === site.pattern);
       const updated =
         idx >= 0
@@ -428,12 +398,6 @@
       metaList.appendChild(clarityBadge);
     }
 
-    const contrastBadge = document.createElement("span");
-    contrastBadge.className = "mode-badge";
-    contrastBadge.textContent = (site.contrast || "aa").toUpperCase();
-    contrastBadge.title = "Contrast level";
-    metaList.appendChild(contrastBadge);
-
     for (const tag of site.tags) {
       const chip = document.createElement("span");
       chip.className = "tag-chip";
@@ -441,12 +405,13 @@
       metaList.appendChild(chip);
     }
 
+    // Exclude chips
     if (site.excludes && site.excludes.length) {
       for (const ex of site.excludes) {
         const chip = document.createElement("span");
         chip.className = "exclude-chip";
         chip.textContent = ex;
-        chip.title = "Excluded";
+        chip.title = "Excluded path";
         metaList.appendChild(chip);
       }
     }
@@ -495,7 +460,6 @@
     return { main, actions };
   }
 
-<<<<<<< HEAD
   async function renderPreferences() {
     const stored = await chrome.storage.local.get(["contrastLevel", "autoContrast", "smartIcons"]);
     const level = matcher.resolveContrastLevel(stored);
@@ -517,8 +481,6 @@
     smartIconsToggle.setAttribute("aria-checked", iconsOn ? "true" : "false");
   }
 
-=======
->>>>>>> ce7813f (Your message here)
   async function renderSites() {
     const seq = ++sitesRenderSeq;
     const { darkSites = [] } = await chrome.storage.local.get("darkSites");
@@ -712,7 +674,6 @@
     }
   }
 
-<<<<<<< HEAD
   contrastLevelSelect.addEventListener("change", async () => {
     const level = matcher.resolveContrastLevel({ contrastLevel: contrastLevelSelect.value });
     await chrome.storage.local.set({ contrastLevel: level });
@@ -723,8 +684,6 @@
     await chrome.storage.local.set({ smartIcons: next });
   });
 
-=======
->>>>>>> ce7813f (Your message here)
   addSiteForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     resetClearAllArm();
@@ -737,7 +696,6 @@
 
     const tags = matcher.normalizeTags(newTagsInput.value);
     const mode = matcher.normalizeMode(newModeSelect.value);
-    const contrast = newContrastSelect.value;
     const excludes = parseExcludes(newExcludesInput.value);
     const { darkSites = [] } = await chrome.storage.local.get("darkSites");
     const normalized = matcher.normalizeSites(darkSites);
@@ -757,11 +715,7 @@
       activeTagFilter = null;
     }
     await chrome.storage.local.set({
-<<<<<<< HEAD
       darkSites: [...normalized, { pattern: parsed.normalized, tags, mode, detect: true, contrast: null, excludes }],
-=======
-      darkSites: [...normalized, { pattern: parsed.normalized, tags, mode, contrast, excludes }],
->>>>>>> ce7813f (Your message here)
     });
   });
 
@@ -827,12 +781,10 @@
     if (area !== "local") return;
     if (changes.darkSites && !editingPattern) renderSites();
     if (changes.overrides) renderOverrides();
-<<<<<<< HEAD
     if (changes.contrastLevel || changes.smartIcons) renderPreferences();
-=======
->>>>>>> ce7813f (Your message here)
   });
 
+  renderPreferences();
   renderSites();
   renderOverrides();
 })();
