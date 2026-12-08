@@ -255,7 +255,31 @@
       return el;
     };
 
+    // A page that paints an explicit light root background and only has dark *sections* (a navy hero, a
+    // dark banner) is a light page: those sections end well before the document does, with the light root
+    // showing below them (MediaFire). Their samples are not counted. A dark app shell that runs to the
+    // end of the document (body #fff under a full-height dark #app) still votes normally.
+    const lightRoot = Boolean(rootBgRaw && lumOf(canvas) > 0.4);
+    const docHeight = Math.max(html.scrollHeight || 0, (body && body.scrollHeight) || 0);
+    const scrollY = (win && win.scrollY) || 0;
+    const endsAboveDocEnd = (el) => {
+      if (!lightRoot || !el || typeof el.getBoundingClientRect !== "function" || docHeight <= h) return false;
+      try {
+        return el.getBoundingClientRect().bottom + scrollY < docHeight - h * 0.5;
+      } catch {
+        return false;
+      }
+    };
+    const isFixed = (el) => {
+      try {
+        return cs(el).position === "fixed";
+      } catch {
+        return false;
+      }
+    };
+
     let samples = 0;
+    let skipped = 0;
     if (w > 0 && h > 0 && typeof d.elementFromPoint === "function") {
       for (let i = 0; i < SAMPLE_GRID; i++) {
         for (let j = 0; j < SAMPLE_GRID; j++) {
@@ -268,16 +292,30 @@
           if (!el) continue;
           if (el.tagName && MEDIA_TAGS.has(el.tagName.toUpperCase())) el = el.parentElement;
           let bg = null;
+          let surface = null;
+          let overlay = false;
           for (
-            let cur = el;
-            cur && cur.nodeType === 1;
-            cur = cur.parentElement || (typeof cur.getRootNode === "function" ? cur.getRootNode().host : null)
+            let cur = el, depth = 0;
+            cur && cur.nodeType === 1 && depth < 40;
+            cur = cur.parentElement || (typeof cur.getRootNode === "function" ? cur.getRootNode().host : null), depth++
           ) {
-            const c = solidBg(cur);
-            if (c) {
-              bg = c.a >= 0.99 ? c : compositeOverCanvas(c, canvas);
+            if (cur === html || cur === body) break;
+            // Cookie bars, chat bubbles and other fixed overlays say nothing about the page's theme
+            if (isFixed(cur)) {
+              overlay = true;
               break;
             }
+            if (!bg) {
+              const c = solidBg(cur);
+              if (c) {
+                bg = c.a >= 0.99 ? c : compositeOverCanvas(c, canvas);
+                surface = cur;
+              }
+            }
+          }
+          if (overlay || (surface && endsAboveDocEnd(surface))) {
+            skipped++;
+            continue;
           }
           vote(lumOf(bg || canvas), 1);
           samples++;
@@ -287,7 +325,7 @@
     return {
       dark: darkVotes > lightVotes,
       decided: true,
-      reason: `sampled:${samples}:dark=${darkVotes}:light=${lightVotes}`,
+      reason: `sampled:${samples}:skipped=${skipped}:dark=${darkVotes}:light=${lightVotes}`,
     };
   }
 

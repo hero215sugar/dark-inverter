@@ -299,14 +299,14 @@
     return detect !== false;
   }
 
-  /** Per-site contrast override: null (inherit global), "off", "AA", "AAA", or numeric ratio 3..12. */
+  /** Per-site contrast override: null (inherit global), "off", "AA", "AAA", or numeric ratio 3..18 (18 is about pure white on the dark canvas). */
   function normalizeSiteContrast(val) {
     if (val === null || val === undefined || val === "") return null;
     if (val === "off" || val === "AA" || val === "AAA") return val;
     const n = typeof val === "number" ? val : typeof val === "string" && /^\d+(?:\.\d+)?$/.test(val.trim()) ? Number(val) : NaN;
     if (Number.isFinite(n)) {
       if (n <= 0) return "off";
-      const clamped = Math.min(12, Math.max(3, Math.round(n * 10) / 10));
+      const clamped = Math.min(18, Math.max(3, Math.round(n * 10) / 10));
       if (clamped === 4.5) return "AA";
       if (clamped === 7) return "AAA";
       return clamped;

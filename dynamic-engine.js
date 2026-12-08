@@ -8,6 +8,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : self, function () {
   "use strict";
 
+  const BORDER_COLOR_LONGHANDS = new Set(["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"]);
   const INLINE_COLOR_PROPS = [
     ["background-color", "bg"],
     ["color", "text"],
@@ -30,10 +31,20 @@
   // first) yet still loses to every page rule, so :hover/state rules keep working. Fully reversible.
   const SVG_NS = "http://www.w3.org/2000/svg";
   const SVG_COLOR_ATTRS = ["fill", "stroke", "stop-color", "flood-color"];
-  const SVG_ATTR_SELECTOR = "[fill], [stroke], [stop-color], [flood-color]";
+  // svg:not([fill]) catches icons that never set a fill and so paint in SVG's default black (Google Drive's
+  // sidebar): no stylesheet or attribute declares that black, so nothing else can rewrite it.
+  const SVG_ATTR_SELECTOR = "[fill], [stroke], [stop-color], [flood-color], svg:not([fill])";
+  const SVG_DEFAULT_BLACK = "rgb(0, 0, 0)";
   const SVG_SKIP_VALUES = new Set(["none", "currentcolor", "inherit", "transparent", "context-fill", "context-stroke"]);
   const SVG_ICON_MAX_PX = 40; // smaller side at or below this: glyph/icon (text role); above: artwork (bg role)
   const MAX_SVG_SCAN = 3000;
+  // Floating surfaces lifted off the canvas in a dark target (see elevateFloatingSurfaces)
+  const FLOATING_SELECTOR =
+    'dialog, [role="dialog"], [role="alertdialog"], [role="tooltip"], [role="menu"], [role="listbox"], ' +
+    '[class*="tooltip" i], [class*="popover" i], [class*="popup" i], [class*="dropdown-menu" i], [class*="flyout" i]';
+  const MAX_FLOATING_SCAN = 200;
+  const ELEVATED_SURFACE = "rgb(40, 40, 40)"; // #282828, the menu/tooltip surface of YouTube's and Google's dark themes
+  const CANVAS_LEVEL_LUMINANCE = 0.0125; // about #1c1c1c: darker surfaces are indistinguishable from the canvas
 
   // Media-aware Auto-Contrast: text whose ancestors are all transparent is hit-tested to find what is
   // painted beneath it (layout is clean during the read phase, so this costs no forced reflow)
@@ -51,8 +62,11 @@
     "", "text", "search", "email", "url", "tel", "password", "number", "date", "time", "datetime-local",
   ]);
 
+  // `font` matters for translated pages: Chrome/Google Translate move every text run into
+  // <font><font>, which leaves the original element with no direct text to measure.
   const CONTRAST_TARGET_SELECTOR =
-    "a, p, span, div, li, td, th, h1, h2, h3, h4, h5, h6, label, button, small, strong, em, code, dt, dd, input, textarea, select, [contenteditable]";
+    "a, p, span, div, li, td, th, h1, h2, h3, h4, h5, h6, label, button, small, strong, em, code, dt, dd, input, textarea, select, [contenteditable], " +
+    "font, b, i, u, s, mark, abbr, cite, q, sub, sup, time, kbd, samp, var, del, ins, bdi, pre, blockquote, figcaption, caption, legend, summary";
 
   const MAX_CONTRAST_SCAN = 3000;
   const MAX_INLINE_SCAN = 2000;
@@ -835,6 +849,9 @@
 
         for (const [prop, role] of INLINE_COLOR_PROPS) {
           if (contrastOwned && Object.prototype.hasOwnProperty.call(contrastOwned, prop)) continue;
+          // Writing border-color also rewrote the four longhands; reading them back would record our
+          // own output as the page's original (and restore it on teardown, after the shorthand)
+          if (BORDER_COLOR_LONGHANDS.has(prop) && propMap && propMap.has("border-color")) continue;
           const val = el.style.getPropertyValue(prop);
           const saved = propMap ? propMap.get(prop) : null;
           if (!val) {
@@ -906,6 +923,24 @@
       if (attr === "stop-color" || attr === "flood-color") return "bg";
       if (attr === "stroke") return iconLike ? "text" : "border";
       return iconLike ? "text" : "bg";
+    }
+
+    /** An icon-sized root <svg> with no fill anywhere it would inherit from, still painting default black. */
+    function isDefaultBlackIcon(el, sizeCache) {
+      if (!el.tagName || el.tagName.toLowerCase() !== "svg") return false;
+      if (!isIconLikeSvg(el, sizeCache)) return false;
+      try {
+        return getCS(el).fill === SVG_DEFAULT_BLACK;
+      } catch {
+        return false;
+      }
+    }
+
+    function isSaturatedColor(value) {
+      const c = colorEngine.parseColor(value);
+      if (!c || c.a === 0) return false;
+      const { s, l } = colorEngine.rgbToHsl(c.r, c.g, c.b);
+      return s >= 0.35 && l > 0.15 && l < 0.85;
     }
 
     /** Icons/glyphs (small side <= 40px, or not laid out, e.g. sprite <symbol>s) use the text role. */
@@ -1004,11 +1039,17 @@
           const src = el.getAttribute(attr);
           const prev = saved ? saved.get(attr) : undefined;
           if (prev !== undefined && prev === src) continue; // already rewritten from this exact value
-          const value = src === null ? "" : src.trim();
+          let value = src === null ? "" : src.trim();
+          if (src === null && attr === "fill" && targetTheme === "dark" && isDefaultBlackIcon(el, sizeCache)) {
+            value = "#000";
+          }
           const lower = value.toLowerCase();
           let next = null;
           if (value && !SVG_SKIP_VALUES.has(lower) && !lower.startsWith("url(") && !lower.startsWith("var(")) {
-            const role = svgRoleFor(attr, isIconLikeSvg(el, sizeCache));
+            let role = svgRoleFor(attr, isIconLikeSvg(el, sizeCache));
+            // Saturated fills in icons are brand/status colors (YouTube's red play button): they only need
+            // non-text contrast (WCAG 1.4.11, 3:1), not the text level, or red turns pink.
+            if (role === "text" && isSaturatedColor(value)) role = "ring";
             const out = colorEngine.transformValueColors(value, role, targetTheme, cssOpts());
             if (out && out !== value) next = out;
           }
@@ -1165,6 +1206,69 @@
       return null;
     }
 
+    function snapshotContrastProps(el, props) {
+      let snapshot = savedContrastColors.get(el);
+      if (!snapshot) {
+        snapshot = {};
+        savedContrastColors.set(el, snapshot);
+      }
+      for (const prop of props) {
+        if (Object.prototype.hasOwnProperty.call(snapshot, prop)) continue;
+        const prevVal = el.style.getPropertyValue(prop);
+        const prevPri = typeof el.style.getPropertyPriority === "function" ? el.style.getPropertyPriority(prop) : "";
+        snapshot[prop] = { hadVal: Boolean(prevVal), value: prevVal, priority: prevPri };
+      }
+    }
+
+    /**
+     * Floating surfaces (tooltips, popovers, menus) whose light background was mapped to the page's own
+     * dark canvas tone vanish into the page. Native dark themes lift them to an elevated surface instead;
+     * do the same so their edge is visible again. Stored like a contrast fix (reversible, never re-read as
+     * a page inline color, and restored before inline styles).
+     */
+    function elevateFloatingSurfaces(root) {
+      if (targetTheme !== "dark" || !root) return;
+      const list = [];
+      try {
+        if (root.nodeType === 1 && typeof root.matches === "function" && root.matches(FLOATING_SELECTOR)) list.push(root);
+        if (typeof root.querySelectorAll === "function") {
+          for (const el of root.querySelectorAll(FLOATING_SELECTOR)) {
+            if (list.length >= MAX_FLOATING_SCAN) break;
+            list.push(el);
+          }
+        }
+      } catch {
+        return;
+      }
+      const vw = (w && w.innerWidth) || 0;
+      const vh = (w && w.innerHeight) || 0;
+      const writes = [];
+      for (const el of list) {
+        if (isProtectedElement(el)) continue;
+        let cs;
+        try {
+          cs = getCS(el);
+        } catch {
+          continue;
+        }
+        if (cs.display === "none" || (cs.position !== "absolute" && cs.position !== "fixed")) continue;
+        const bg = colorEngine.parseColor(cs.backgroundColor);
+        if (!bg || bg.a < 0.95) continue;
+        if (colorEngine.relativeLuminance(bg.r, bg.g, bg.b) > CANVAS_LEVEL_LUMINANCE) continue; // already distinct
+        if (vw > 0 && vh > 0 && typeof el.getBoundingClientRect === "function") {
+          const r = el.getBoundingClientRect();
+          if (r.width >= vw * 0.9 && r.height >= vh * 0.9) continue; // full-screen layer, not a floating card
+        }
+        writes.push(el);
+      }
+      for (const el of writes) {
+        snapshotContrastProps(el, ["background-color"]);
+        el.style.setProperty("background-color", ELEVATED_SURFACE, "important");
+        if (!el.hasAttribute("data-dark-inverter-contrast")) el.setAttribute("data-dark-inverter-contrast", "elevated");
+        markOwnStyle(el);
+      }
+    }
+
     function restoreContrastFixes() {
       for (const el of Array.from(savedContrastColors.keys())) {
         restoreContrastForElement(el);
@@ -1193,6 +1297,8 @@
           }
         }
       }
+      // Before measuring text, so tooltip/menu text is checked against the lifted surface
+      if (guardOn) elevateFloatingSurfaces(root);
 
       const scanRoots = [];
       if (contrastOnly) {
@@ -1319,27 +1425,9 @@
           ? ["color", "-webkit-text-fill-color", "caret-color"]
           : ["color"];
         const allProps = formattedBg ? [...propsToSet, "background-color"] : propsToSet;
-        const existingSnapshot = savedContrastColors.get(el);
-        if (existingSnapshot && formattedBg && !existingSnapshot["background-color"]) {
-          const prevVal = el.style.getPropertyValue("background-color");
-          existingSnapshot["background-color"] = {
-            hadVal: Boolean(prevVal),
-            value: prevVal,
-            priority: el.style.getPropertyPriority("background-color"),
-          };
-        }
-        if (!existingSnapshot) {
-          const snapshot = {};
-          for (const prop of allProps) {
-            const prevVal = el.style.getPropertyValue(prop);
-            const prevPri =
-              typeof el.style.getPropertyPriority === "function"
-                ? el.style.getPropertyPriority(prop)
-                : "";
-            snapshot[prop] = { hadVal: Boolean(prevVal), value: prevVal, priority: prevPri };
-          }
-          savedContrastColors.set(el, snapshot);
-        }
+        // Snapshot every property before its first write, including onto an existing snapshot (an
+        // elevated surface already holds "background-color" and may now also get a text color)
+        snapshotContrastProps(el, allProps);
         for (const prop of propsToSet) {
           el.style.setProperty(prop, formatted, "important");
         }

@@ -118,7 +118,7 @@
   const TINT_MAX_ALPHA = 0.25;
 
   const MIN_CUSTOM_CONTRAST = 3.0;
-  const MAX_CUSTOM_CONTRAST = 12.0;
+  const MAX_CUSTOM_CONTRAST = 18.0; // ~pure white (or black) text on the engine's canvas
 
   function normalizeContrastLevel(level) {
     if (level === "AA" || level === "AAA" || level === "off") return level;
@@ -496,6 +496,10 @@
     const { h, s, l } = rgbToHsl(rgba.r, rgba.g, rgba.b);
     const a = rgba.a;
     const textTarget = (opts && opts.textContrast) || DEFAULT_TEXT_CONTRAST;
+    // Near-black/near-white tints report inflated HSL saturation (#101418 is "20%" saturated), so text
+    // neutrality is judged by chroma too. Neutral text is mirrored to a near-white/near-black like native
+    // dark themes do, instead of being lifted only to the bare contrast threshold (a dull slate gray).
+    const neutralText = s < 0.15 || Math.max(rgba.r, rgba.g, rgba.b) - Math.min(rgba.r, rgba.g, rgba.b) < 24;
 
     // "ring" (outline / focus indicators): non-text contrast (WCAG 1.4.11, 3:1), preserving subtle low-alpha rings
     if (role === "ring") {
@@ -551,7 +555,7 @@
       }
       if (role === "text") {
         if (l < 0.58) {
-          if (s < 0.15) {
+          if (neutralText) {
             const t = l / 0.58;
             const nextL = 0.91 - t * 0.27;
             return ensureContrast({ ...hslToRgb(h, s, nextL), a }, DARK_CANVAS_RGB, textTarget);
@@ -593,7 +597,7 @@
     }
     if (role === "text") {
       if (l > 0.45) {
-        if (s < 0.15) {
+        if (neutralText) {
           const t = (l - 0.45) / 0.55;
           const nextL = 0.42 - t * 0.33;
           return ensureContrast({ ...hslToRgb(h, s, nextL), a }, LIGHT_CANVAS_RGB, textTarget);
@@ -627,11 +631,22 @@
   function transformVarFallback(varToken, role, targetTheme, opts) {
     const inner = varToken.slice(4, -1);
     const commaIdx = inner.indexOf(",");
-    if (commaIdx === -1) return varToken;
-    const varName = inner.slice(0, commaIdx);
-    const fallback = inner.slice(commaIdx + 1);
-    const nextFallback = transformValueColors(fallback, role, targetTheme, opts);
-    return nextFallback !== fallback ? `var(${varName},${nextFallback})` : varToken;
+    // Already our own per-role wrapper: leave it whole so its fallback is not wrapped again
+    if (inner.trim().startsWith("--dark-inverter-")) return varToken;
+    let next = varToken;
+    if (commaIdx !== -1) {
+      const varName = inner.slice(0, commaIdx);
+      const fallback = inner.slice(commaIdx + 1);
+      const nextFallback = transformValueColors(fallback, role, targetTheme, opts);
+      if (nextFallback !== fallback) next = `var(${varName},${nextFallback})`;
+    }
+    // Background/text uses of a hue-named palette variable read its per-role variant first (see ROLE_VARIANT_PREFIX)
+    const name = (commaIdx === -1 ? inner : inner.slice(0, commaIdx)).trim();
+    if ((role === "bg" || role === "text") && /^--[\w-]+$/.test(name) && !name.startsWith("--dark-inverter-") &&
+        customPropertyNameRole(name) === undefined) {
+      next = `var(${roleVariantName(name, role)}, ${next})`;
+    }
+    return next;
   }
 
   function transformValueColors(value, role, targetTheme, opts) {
@@ -697,8 +712,12 @@
     return false;
   }
 
-  function inferCustomPropertyRole(propName, sampleColor, targetTheme) {
-    if (/(?:^--.*(?:static|fixed|constant|always|brand-white|brand-black|font|family|anim|transition|duration|spacing|radius|size|z-index))/i.test(propName)) {
+  // Role implied by a custom property's name alone: a role, null (never transform), or undefined (the name
+  // gives no hint, so the role is guessed from the color's lightness).
+  function customPropertyNameRole(propName) {
+    // "size" must end a word: a bare substring match also hit "--color-emphasized" (Wikipedia's heading
+    // color), which then never got transformed and left every heading near-black on a dark page.
+    if (/(?:^--.*(?:static|fixed|constant|always|brand-white|brand-black|font|family|anim|transition|duration|spacing|radius|size(?![a-z])|z-index))/i.test(propName)) {
       return null;
     }
     if (/(?:bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|button-bg|input-bg|base-bg|raised|layer)/i.test(propName)) {
@@ -710,6 +729,22 @@
     if (/(?:text|fg|foreground|ink|link|heading|title|label|icon|color|accent|muted|subtle|placeholder|disabled|action)/i.test(propName)) {
       return "text";
     }
+    return undefined;
+  }
+
+  // Palette variables named only by hue ("--mf-blue3", "--gray-900") are often used both as a text color and
+  // as a background, and a single guessed role breaks one of the two (MediaFire's dark-blue header turned
+  // light blue because the shared variable was lightened for text). Each such variable also gets per-role
+  // variants that background and text uses read first, falling back to the variable itself.
+  const ROLE_VARIANT_PREFIX = { bg: "--dark-inverter-bg", text: "--dark-inverter-text" };
+
+  function roleVariantName(varName, role) {
+    return ROLE_VARIANT_PREFIX[role] + varName.slice(1);
+  }
+
+  function inferCustomPropertyRole(propName, sampleColor, targetTheme) {
+    const named = customPropertyNameRole(propName);
+    if (named !== undefined) return named;
     const { l } = rgbToHsl(sampleColor.r, sampleColor.g, sampleColor.b);
     if (targetTheme === "dark") {
       if (l > 0.65) return "bg";
@@ -743,7 +778,15 @@
       const role = inferCustomPropertyRole(propLower, sample, targetTheme);
       if (!role) return null;
       const nextVal = transformValueColors(val, role, targetTheme, opts);
-      return nextVal !== val ? `${prop}: ${nextVal}${important};` : null;
+      const decls = nextVal !== val ? [`${prop}: ${nextVal}${important};`] : [];
+      if (customPropertyNameRole(propLower) === undefined && !propLower.startsWith("--dark-inverter-")) {
+        for (const variantRole of ["bg", "text"]) {
+          if (variantRole === role) continue;
+          const variantVal = transformValueColors(val, variantRole, targetTheme, opts);
+          if (variantVal !== nextVal) decls.push(`${roleVariantName(prop, variantRole)}: ${variantVal}${important};`);
+        }
+      }
+      return decls.length ? decls.join(" ") : null;
     }
 
     const role = COLOR_PROP_ROLES.get(propLower);

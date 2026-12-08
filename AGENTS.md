@@ -83,7 +83,7 @@ There is no build, lint, or test command.
 - **Clean teardown:** State lives on `<html>` and elements as `data-dark-inverter*` attributes (`-preload`, `-source`, `-dynamic`, `-override`, `-bg`, `-contrast`, `-emoji`, `-shadow`, `-img`, `-fill`/`-stroke`/`-stop-color`/`-flood-color`, `-fixes`). Disabling or skipping must remove all of them and restore contrast fixes *before* inline styles.
 
 ### Storage (`chrome.storage.local`)
-- **`darkSites`**: array of `{ pattern, tags, mode, detect, contrast, excludes }`. `mode`: `"dynamic" | "invert" | "light"`; `detect`: boolean, default `true`; `contrast`: `null` (inherit) or `"off" | "AA" | "AAA" | number` 3..12. Always pass through `site-matcher.js` normalizers.
+- **`darkSites`**: array of `{ pattern, tags, mode, detect, contrast, excludes }`. `mode`: `"dynamic" | "invert" | "light"`; `detect`: boolean, default `true`; `contrast`: `null` (inherit) or `"off" | "AA" | "AAA" | number` 3..18. Always pass through `site-matcher.js` normalizers.
 - **`overrides`**: `{ [origin]: [{ selector, tag, action, enabled }] }`, from the element picker (`picked` message; `action`: `"invert" | "keep" | "contrast"`) or Options.
 - **`contrastLevel`**: `"off" | "AA" | "AAA" | number` (legacy `autoContrast: false` migrates to `"off"`; default `"AAA"`).
 - **`smartIcons`**: boolean, default `true`.
