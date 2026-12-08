@@ -11,6 +11,7 @@ const PAGE_HOOK_FILE = "page-hook.js";
 const BADGE_COLOR = "#4a90d9";
 const CONTENT_JS_FILES = [
   "site-matcher.js",
+  "site-fixes.js",
   "color-engine.js",
   "dom-processor.js",
   "dynamic-engine.js",

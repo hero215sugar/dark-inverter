@@ -134,6 +134,42 @@
     const ownStyleState = new WeakMap(); // Element -> style attribute right after our last inline write
     const savedSvgAttrs = new Map(); // SVG Element -> Map<attr, source attribute value we rewrote>
     let svgRuleRoots = new WeakSet(); // shadow roots that received the SVG attribute rules
+    // Bundled site fixes (site-fixes.js): ":is(...)" lists — :is() parses forgivingly, so one stale
+    // selector cannot break the rest
+    let fixProtectSelector = ""; // filter-inverted by the site fix: never recolor inside
+    let fixIgnoreInlineSelector = ""; // keep authored inline style / SVG color attributes
+
+    function toIsList(list) {
+      const items = Array.isArray(list) ? list.filter((x) => typeof x === "string" && x.trim()) : [];
+      return items.length > 0 ? `:is(${items.join(", ")})` : "";
+    }
+
+    /** Applies bundled per-site fixes; returns true when they changed. */
+    function setSiteFixes(fixes) {
+      const nextProtect = toIsList(fixes && fixes.invert);
+      const nextIgnore = toIsList(fixes && fixes.ignoreInline);
+      const changed = nextProtect !== fixProtectSelector || nextIgnore !== fixIgnoreInlineSelector;
+      fixProtectSelector = nextProtect;
+      fixIgnoreInlineSelector = nextIgnore;
+      return changed;
+    }
+
+    function safeClosest(el, sel) {
+      try {
+        return typeof el.closest === "function" ? el.closest(sel) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function isInlineIgnored(el) {
+      if (!fixIgnoreInlineSelector || !el || typeof el.matches !== "function") return false;
+      try {
+        return el.matches(fixIgnoreInlineSelector);
+      } catch {
+        return false;
+      }
+    }
 
     function isGuardOn() {
       return contrastLevel !== "off";
@@ -166,7 +202,9 @@
       return (
         el.hasAttribute("data-dark-inverter-dynamic") ||
         el.hasAttribute("data-dark-inverter-dynamic-base") ||
-        el.hasAttribute("data-dark-inverter-shadow")
+        el.hasAttribute("data-dark-inverter-shadow") ||
+        el.hasAttribute("data-dark-inverter-fixes") ||
+        el.hasAttribute("data-dark-inverter-override-style")
       );
     }
 
@@ -179,6 +217,7 @@
         if (domProcessor.VIDEO_PLAYER_SELECTOR && el.closest(domProcessor.VIDEO_PLAYER_SELECTOR)) {
           return true;
         }
+        if (fixProtectSelector && safeClosest(el, fixProtectSelector)) return true;
       }
       return false;
     }
@@ -681,7 +720,7 @@
       let count = 0;
       for (const el of targets) {
         if (count >= MAX_INLINE_SCAN) break;
-        if (isProtectedElement(el)) {
+        if (isProtectedElement(el) || isInlineIgnored(el)) {
           restoreInlineStylesForElement(el);
           continue;
         }
@@ -845,7 +884,7 @@
       const writes = [];
       for (const el of targets) {
         if (!el || el.namespaceURI !== SVG_NS) continue;
-        if (isProtectedElement(el)) {
+        if (isProtectedElement(el) || isInlineIgnored(el)) {
           if (savedSvgAttrs.has(el)) writes.push({ el, restore: true });
           continue;
         }
@@ -1280,6 +1319,7 @@
       redetect,
       checkSheetChanges,
       isOwnStyleState,
+      setSiteFixes,
       processShadowRoot,
       runAutoContrast,
       restoreContrastFixes,

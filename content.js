@@ -10,6 +10,7 @@
   const dom = globalThis.DarkInverterDom;
   const colorEngine = globalThis.DarkInverterColor;
   const dynamicApi = globalThis.DarkInverterDynamic;
+  const siteFixesApi = globalThis.DarkInverterSiteFixes;
   if (!matcher || !dom) return;
 
   const NON_VISUAL_TAGS = new Set([
@@ -30,6 +31,8 @@
   let siteMode = "dynamic"; // stored site mode: "dynamic" | "invert" | "light"
   let siteDetect = true; // skip pages that already have the wanted theme
   let hintSelectors = []; // bundled per-site "page is dark" hints
+  let currentSiteFixes = null; // merged site-fixes.js entries for this URL
+  let siteFixStyleEl = null;
   let invertSkipped = false;
   let themeObserver = null;
   let themeRecheckTimer = null;
@@ -126,6 +129,30 @@
       overrideStyleEl.textContent = buildOverrideCss();
     }
     container.appendChild(overrideStyleEl);
+  }
+
+  /** Site-fix CSS (Dynamic invert targets, Invert-mode counter-inversion exemptions), scoped per mode. */
+  function ensureSiteFixStyle() {
+    const css = siteFixesApi && currentSiteFixes ? siteFixesApi.buildSiteFixCss(currentSiteFixes) : "";
+    if (!css) {
+      removeSiteFixStyle();
+      return;
+    }
+    const container = document.head || document.documentElement;
+    if (!container) return;
+    if (!siteFixStyleEl) {
+      siteFixStyleEl = document.createElement("style");
+      siteFixStyleEl.setAttribute("data-dark-inverter-fixes", "1");
+    }
+    if (siteFixStyleEl.textContent !== css) siteFixStyleEl.textContent = css;
+    if (!siteFixStyleEl.isConnected) container.appendChild(siteFixStyleEl);
+  }
+
+  function removeSiteFixStyle() {
+    if (siteFixStyleEl) {
+      siteFixStyleEl.remove();
+      siteFixStyleEl = null;
+    }
   }
 
   function removeOverrideStyle() {
@@ -676,7 +703,9 @@
       node.nodeType === Node.ELEMENT_NODE &&
       (node.hasAttribute("data-dark-inverter-dynamic") ||
         node.hasAttribute("data-dark-inverter-dynamic-base") ||
-        node.hasAttribute("data-dark-inverter-shadow"))
+        node.hasAttribute("data-dark-inverter-shadow") ||
+        node.hasAttribute("data-dark-inverter-fixes") ||
+        node.hasAttribute("data-dark-inverter-override-style"))
     );
   }
 
@@ -885,8 +914,12 @@
       if (currentMode === "invert") disableInvertMode();
       else if (currentMode === "dynamic") disableDynamicMode();
       currentMode = "off";
+      removeSiteFixStyle();
       return;
     }
+
+    // Scoped by the <html> mode attributes, so it is inert until a mode actually applies
+    ensureSiteFixStyle();
 
     if (currentMode !== targetMode) {
       if (currentMode === "invert") disableInvertMode();
@@ -949,6 +982,9 @@
       lastUrl = href;
       const settings = matcher.resolveSiteSettings(darkSites, href);
       const siteOverrides = collectMatchingOverrides(overrides, href, location.origin);
+      currentSiteFixes = settings && siteFixesApi ? siteFixesApi.resolveSiteFixes(href, matcher) : null;
+      hintSelectors = currentSiteFixes ? Array.from(currentSiteFixes.darkHints) : [];
+      if (dynamicEngine) dynamicEngine.setSiteFixes(currentSiteFixes);
       await applyMode(
         settings ? settings.mode : "off",
         siteOverrides,
