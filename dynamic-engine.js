@@ -1,4 +1,4 @@
-// dynamic-engine.js — Semantic CSS Dynamic Theme Engine (zero filter on body/html) + WCAG Auto-Contrast Guard.
+// dynamic-engine.js — Semantic CSS Dynamic Theme Engine (zero filter on body/html) + WCAG Auto-Contrast Guard (per-site level).
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) {
@@ -121,6 +121,7 @@
     // "dark" | "light" | "skip" (page already has the wanted theme: leave it untouched)
     let targetTheme = "dark";
     let themeDetectedWithBody = false;
+<<<<<<< HEAD
     let preferTheme = "dark"; // site mode "dynamic" -> "dark", "light" -> "light"
     let detectNative = true; // skip pages that already have preferTheme
     let hintSelectors = [];
@@ -207,6 +208,17 @@
         }
       }
     }
+=======
+    let autoContrastEnabled = true;
+    let contrastLevel = "aa";
+    let runId = 0;
+
+    let baseStyleEl = null;
+    const processedSources = new Map();
+    const injectedShadowStyles = new Set();
+    const savedInlineProps = new Map();
+    const savedContrastColors = new Map();
+>>>>>>> ce7813f (Your message here)
 
     function isOwnStyle(el) {
       return (
@@ -233,6 +245,7 @@
       return false;
     }
 
+<<<<<<< HEAD
     function hasContrastOverrides(root) {
       if (!root) return false;
       if (root.nodeType === 1 && typeof root.closest === "function" && root.closest('[data-dark-inverter-override="contrast"]')) {
@@ -273,6 +286,23 @@
     function resolveTarget(pageIsDark) {
       if (preferTheme === "light") return detectNative && !pageIsDark ? "skip" : "light";
       return detectNative && pageIsDark ? "skip" : "dark";
+=======
+    function isLargeText(el) {
+      let cs;
+      try {
+        cs = getCS(el);
+      } catch {
+        return false;
+      }
+      const size = parseFloat(cs.fontSize) || 0;
+      const weight = parseInt(cs.fontWeight) || 400;
+      return size >= 24 || (size >= 18.66 && weight >= 700);
+    }
+
+    function getContrastThreshold(level, large) {
+      if (level === "aaa") return large ? 4.5 : 7.0;
+      return large ? 3.0 : 4.5;
+>>>>>>> ce7813f (Your message here)
     }
 
     function detectTargetTheme() {
@@ -352,10 +382,6 @@
       baseStyleEl.textContent = buildBaseDynamicCSS(targetTheme);
     }
 
-    /**
-     * Inserts each rewritten <style> immediately after its source element so CSS cascade order
-     * between site stylesheets (e.g. Sheet B setting background: transparent after Sheet A) is preserved.
-     */
     function upsertTransformedStyle(sourceNode, transformedCss, fallbackContainer, isShadow) {
       const existing = processedSources.get(sourceNode) || {};
       if (!transformedCss) {
@@ -381,7 +407,6 @@
         styleEl.textContent = transformedCss;
       }
 
-      // Only insert on creation or if detached — keep positioned immediately after sourceNode
       if (isNew || !styleEl.parentNode) {
         if (
           sourceNode &&
@@ -625,7 +650,6 @@
       const fallbackContainer = isShadow ? root : getHostContainer();
       if (!fallbackContainer) return;
 
-      // 1. Inline <style> elements (also extract same-origin @import rules via s.sheet when available)
       const styleEls = root.querySelectorAll("style");
       for (const s of styleEls) {
         if (myRunId !== runId || !active) return;
@@ -651,7 +675,6 @@
         }
       }
 
-      // 2. <link rel="stylesheet"> elements
       const linkEls = root.querySelectorAll('link[rel~="stylesheet"]');
       const pendingFetches = [];
       for (const link of linkEls) {
@@ -671,9 +694,13 @@
           entry.loaded = true;
           entry.inFlightHref = null;
           processedSources.set(link, entry);
+<<<<<<< HEAD
         } else if (access.state === "pending") {
           // Stylesheet still downloading (same-origin or cross-origin) — wait for native load so
           // cross-origin links can be proxied once loaded and same-origin links read directly from CSSOM.
+=======
+        } else if (access.state === "pending" && isSameOriginUrl(href)) {
+>>>>>>> ce7813f (Your message here)
           if (!prev.loadListenerAttached && typeof link.addEventListener === "function") {
             prev.loadListenerAttached = true;
             processedSources.set(link, prev);
@@ -721,6 +748,7 @@
         await Promise.allSettled(pendingFetches);
       }
 
+<<<<<<< HEAD
       // 3. Adopted stylesheets (document.adoptedStyleSheets and shadow roots)
       if (myRunId !== runId || !active) return;
       processAdoptedSheets(root);
@@ -744,6 +772,22 @@
         }
         if (src.tagName === "STYLE" && entry && entry.sig !== undefined && styleSignature(src) !== entry.sig) {
           dirtyRoots.add(typeof src.getRootNode === "function" ? src.getRootNode() : d);
+=======
+      if (isShadow && Array.isArray(root.adoptedStyleSheets) && root.adoptedStyleSheets.length > 0) {
+        try {
+          const adoptedCss = root.adoptedStyleSheets
+            .map((sheet) => Array.from(sheet.cssRules || []).map((r) => r.cssText).join("\n"))
+            .join("\n");
+          const prev = processedSources.get(root);
+          if (adoptedCss && (!prev || prev.raw !== adoptedCss)) {
+            const transformed = colorEngine.transformCssText(adoptedCss, targetTheme);
+            upsertTransformedStyle(root, transformed, fallbackContainer, true);
+            const entry = processedSources.get(root);
+            if (entry) entry.raw = adoptedCss;
+          }
+        } catch {
+          // Cross-origin adopted sheet — skip safely
+>>>>>>> ce7813f (Your message here)
         }
       }
       if (adoptedNeedsUpdate(d)) dirtyRoots.add(d);
@@ -1081,14 +1125,11 @@
             }
             layers.push(parsed);
             accumulatedAlpha = 1 - (1 - accumulatedAlpha) * (1 - parsed.a);
-            // Once a solid/high-opacity card or sidebar (>= 70% opacity) is hit, stop walking
-            // so a distant hero background-image on <body> does not disable contrast fixes inside cards.
             if (accumulatedAlpha >= 0.7) {
               if (!isRootEl) foundNonRootSurface = true;
               break;
             }
           }
-          // Skip auto-contrast only when text sits directly over a photo/gradient without an opaque card behind it
           if (cs.backgroundImage && cs.backgroundImage !== "none") {
             return null;
           }
@@ -1172,6 +1213,7 @@
       savedContrastColors.clear();
     }
 
+<<<<<<< HEAD
     /**
      * Two-phase (pure read pass -> batched write pass) WCAG auto-contrast pass (AA or AAA, size-aware)
      * to prevent forced synchronous layout thrashing.
@@ -1206,6 +1248,10 @@
       } else {
         scanRoots.push(root);
       }
+=======
+    function runAutoContrast(root) {
+      if (!active || !autoContrastEnabled || contrastLevel === "off" || !root) return;
+>>>>>>> ce7813f (Your message here)
 
       const candidates = [];
       const seenCandidates = new Set();
@@ -1246,7 +1292,6 @@
       let checked = 0;
       const hitBudget = { left: MAX_HIT_TESTS };
 
-      // Pure READ phase (zero DOM mutations)
       for (const el of candidates) {
         if (checked >= MAX_CONTRAST_SCAN) break;
         if (isProtectedElement(el)) continue;
@@ -1261,7 +1306,6 @@
         }
         if (cs.display === "none" || cs.visibility === "hidden") continue;
 
-        // For form inputs, prefer -webkit-text-fill-color if set, else color
         const rawFg = (isInput && cs.webkitTextFillColor) || cs.color;
         const fg = colorEngine.parseColor(rawFg);
         if (!fg || fg.a < 0.2) continue;
@@ -1269,6 +1313,7 @@
         checked++;
         let bg = getEffectiveBackground(el);
         if (!bg) continue;
+<<<<<<< HEAD
         // WCAG 1.4.3 / 1.4.6: large text (>= 24px, or >= 18.66px bold) has a lower threshold.
         // Elements picked with "High contrast" enforce at least AAA clarity even if the page guard is Off/AA.
         const fontSize = parseFloat(cs.fontSize);
@@ -1315,6 +1360,18 @@
 
       // Batched WRITE phase
       for (const { el, isInput, formatted, formattedBg } of pendingWrites) {
+=======
+        const ratio = colorEngine.contrastRatio(fg, bg);
+        const large = isLargeText(el);
+        const threshold = getContrastThreshold(contrastLevel, large);
+        if (ratio >= threshold) continue;
+
+        const fixed = colorEngine.ensureContrast(fg, bg, threshold);
+        pendingWrites.push({ el, isInput, formatted: colorEngine.formatColor(fixed) });
+      }
+
+      for (const { el, isInput, formatted } of pendingWrites) {
+>>>>>>> ce7813f (Your message here)
         const propsToSet = isInput
           ? ["color", "-webkit-text-fill-color", "caret-color"]
           : ["color"];
@@ -1349,6 +1406,7 @@
       }
     }
 
+<<<<<<< HEAD
     /** Removes every rewritten <style> (document and shadow roots) while keeping source bookkeeping. */
     function removeTransformedStyles() {
       for (const entry of processedSources.values()) {
@@ -1398,6 +1456,12 @@
       const myRunId = ++runId;
       if (setContrastLevel(level)) invalidateProcessedSources();
       setThemePrefs({ theme, detect, hints });
+=======
+    async function enable({ autoContrast = true, contrastLevel: cl = "aa" } = {}) {
+      const myRunId = ++runId;
+      autoContrastEnabled = Boolean(autoContrast);
+      contrastLevel = cl === "off" || cl === "aaa" ? cl : "aa";
+>>>>>>> ce7813f (Your message here)
 
       if (!active) {
         targetTheme = detectTargetTheme();
@@ -1416,8 +1480,12 @@
       if (d.body) {
         restoreProtectedElements();
         rewriteInlineStyles(d.body);
+<<<<<<< HEAD
         rewriteSvgAttributes(d.body);
         if (isGuardOn() || hasContrastOverrides(d.body)) {
+=======
+        if (autoContrastEnabled && contrastLevel !== "off") {
+>>>>>>> ce7813f (Your message here)
           runAutoContrast(d.body);
         } else {
           restoreContrastFixes();
@@ -1426,15 +1494,21 @@
     }
 
     async function refresh({
+<<<<<<< HEAD
       contrastLevel: level = contrastLevel,
       theme,
       detect,
       hints,
+=======
+      autoContrast = autoContrastEnabled,
+      contrastLevel: cl = contrastLevel,
+>>>>>>> ce7813f (Your message here)
       redetectTheme = false,
       rescanStylesheets = true,
       roots = null,
     } = {}) {
       if (!active) return;
+<<<<<<< HEAD
       if ((theme !== undefined || detect !== undefined || hints !== undefined) &&
           setThemePrefs({
             theme: theme === undefined ? preferTheme : theme,
@@ -1459,6 +1533,12 @@
         rescanStylesheets = true;
         roots = null;
       }
+=======
+      autoContrastEnabled = Boolean(autoContrast);
+	  const prevLevel = contrastLevel;
+	  if (cl === "off" || cl === "aa" || cl === "aaa") contrastLevel = cl;
+	  if (contrastLevel !== prevLevel) restoreContrastFixes();
+>>>>>>> ce7813f (Your message here)
 
       if (redetectTheme || (d.body && !themeDetectedWithBody)) {
         const nextTheme = detectTargetTheme();
@@ -1482,7 +1562,11 @@
         rewriteInlineStyles(r);
         rewriteSvgAttributes(r);
       }
+<<<<<<< HEAD
       if (isGuardOn()) {
+=======
+      if (autoContrastEnabled && contrastLevel !== "off") {
+>>>>>>> ce7813f (Your message here)
         for (const r of targetRoots) {
           runAutoContrast(r);
         }
@@ -1514,8 +1598,12 @@
       await processStylesheetsInRoot(shadowRoot, myRunId, true);
       if (myRunId !== runId || !active) return;
       rewriteInlineStyles(shadowRoot);
+<<<<<<< HEAD
       rewriteSvgAttributes(shadowRoot);
       if (isGuardOn() || hasContrastOverrides(shadowRoot)) {
+=======
+      if (autoContrastEnabled && contrastLevel !== "off") {
+>>>>>>> ce7813f (Your message here)
         runAutoContrast(shadowRoot);
       }
     }
