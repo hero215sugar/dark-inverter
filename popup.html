@@ -175,6 +175,17 @@
   }
   #pick:hover:not(:disabled) { background: var(--hover); }
   #pick:disabled { opacity: 0.45; cursor: not-allowed; }
+  #diag {
+    width: 100%;
+    font-size: 12px;
+    padding: 5px 8px;
+    border: 1px dashed var(--border);
+    border-radius: 4px;
+    cursor: pointer;
+    background: transparent;
+    color: var(--muted);
+  }
+  #diag:hover { color: var(--fg); background: var(--hover); }
   #manage {
     align-self: center;
     background: none;
@@ -251,6 +262,7 @@
 
   <div id="ruleInfo" class="rule-info" hidden></div>
   <button id="pick" type="button">Pick element</button>
+  <button id="diag" type="button" title="Copy a report of this page's settings, engine state and picked/overridden elements, for an issue or an AI chat">Copy diagnostic log</button>
   <button id="manage" type="button">Manage sites</button>
   <script src="site-matcher.js"></script>
   <script src="popup.js"></script>

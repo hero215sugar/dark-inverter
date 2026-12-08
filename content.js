@@ -43,6 +43,12 @@
   ];
   let lastUrl = location.href;
   let syncSeq = 0;
+  // Last few extension-side errors, reported by the diagnostic log.
+  const diagNotes = [];
+  function diagNote(text) {
+    diagNotes.push(`${new Date().toISOString().slice(11, 19)} ${String(text).slice(0, 200)}`);
+    if (diagNotes.length > 20) diagNotes.shift();
+  }
 
   // Invert-mode state
   let observer = null;
@@ -1106,7 +1112,8 @@
         matcher.resolveContrastLevel(stored, settings ? settings.contrast : null),
         settings ? settings.detect : true
       );
-    } catch {
+    } catch (err) {
+      diagNote(`sync failed: ${(err && err.message) || err}`);
       clearPreloadShield();
     }
   }
@@ -1192,6 +1199,194 @@
     return { ok: true, activeRules, totalRules, matchedElements: matched.size };
   }
 
+  // ── Diagnostic log ────────────────────────────────────────────────────────────
+  // Built only when the user clicks "Copy diagnostic log". Plain text meant to be pasted into an
+  // issue or an AI chat. It carries no page text: element snippets are the opening tag only.
+  const DIAG_MAX_ELEMENTS = 12;
+  const DIAG_PER_SELECTOR = 3;
+
+  function diagTrim(value, max = 160) {
+    const s = String(value == null ? "" : value).replace(/\s+/g, " ").trim();
+    return s.length > max ? s.slice(0, max) + "…" : s;
+  }
+
+  /** Strips query strings and fragments from URLs so tokens in them are not copied. */
+  function diagStripUrl(value) {
+    return String(value || "").replace(/([a-z][a-z0-9+.-]*:\/\/[^\s"')?#]*)[?#][^\s"')]*/gi, "$1?…");
+  }
+
+  function diagOpeningTag(el) {
+    const parts = [el.tagName.toLowerCase()];
+    for (const attr of Array.from(el.attributes || [])) {
+      const name = attr.name;
+      if (name === "value" || name.startsWith("on")) continue;
+      if (name.startsWith("data-dark-inverter")) continue;
+      parts.push(`${name}="${diagTrim(diagStripUrl(attr.value), 80)}"`);
+      if (parts.length > 12) {
+        parts.push("…");
+        break;
+      }
+    }
+    return `<${parts.join(" ")}>`;
+  }
+
+  /** Background actually behind el: composites ancestor backgrounds until an opaque one. */
+  function diagEffectiveBackground(el) {
+    if (!colorEngine) return "";
+    const layers = [];
+    let cur = el;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard++ < 60) {
+      const c = colorEngine.parseColor(getComputedStyle(cur).backgroundColor);
+      if (c && (c.a ?? 1) > 0) {
+        layers.push(c);
+        if ((c.a ?? 1) >= 1) break;
+      }
+      cur = getParentCrossingShadow(cur);
+    }
+    let base = { r: 255, g: 255, b: 255, a: 1 }; // canvas default
+    for (let i = layers.length - 1; i >= 0; i--) base = colorEngine.compositeOver(layers[i], base);
+    return base;
+  }
+
+  function diagKind(el, cs) {
+    const tag = el.tagName;
+    if (tag === "IMG" || tag === "PICTURE") return "image";
+    if (tag === "SVG" || tag === "svg" || el instanceof SVGElement) return "svg";
+    if (tag === "CANVAS") return "canvas";
+    if (tag === "VIDEO" || tag === "IFRAME" || tag === "EMBED" || tag === "OBJECT") return "media";
+    if (cs.backgroundImage && cs.backgroundImage !== "none") {
+      return /url\(/i.test(cs.backgroundImage) ? "background-image (sprite/raster)" : "background-gradient";
+    }
+    if (cs.maskImage && cs.maskImage !== "none") return "css-mask icon";
+    if (el.children.length === 0 && (el.textContent || "").trim()) return "text";
+    return "container";
+  }
+
+  function diagDescribeElement(el, label) {
+    const cs = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const lines = [`### ${label}`];
+    lines.push(`- tag: \`${diagTrim(diagOpeningTag(el), 300)}\``);
+    lines.push(`- kind: ${diagKind(el, cs)}, size ${Math.round(rect.width)}×${Math.round(rect.height)}`);
+    lines.push(`- color: ${cs.color} · background-color: ${cs.backgroundColor}`);
+    const bg = diagEffectiveBackground(el);
+    if (bg) {
+      const bgText = `rgb(${bg.r}, ${bg.g}, ${bg.b})`;
+      const fg = colorEngine.parseColor(cs.color);
+      const ratio = fg ? colorEngine.contrastRatio(colorEngine.compositeOver(fg, bg), bg) : null;
+      lines.push(`- effective background: ${bgText}${ratio ? ` · text contrast ${ratio.toFixed(2)}:1` : ""}`);
+    }
+    if (cs.backgroundImage && cs.backgroundImage !== "none") {
+      lines.push(`- background-image: ${diagTrim(diagStripUrl(cs.backgroundImage), 200)}`);
+    }
+    if (el instanceof SVGElement || el.querySelector?.("svg")) {
+      lines.push(`- fill: ${cs.fill} · stroke: ${cs.stroke}`);
+    }
+    if (cs.filter && cs.filter !== "none") lines.push(`- filter: ${cs.filter}`);
+    if (cs.mixBlendMode && cs.mixBlendMode !== "normal") lines.push(`- mix-blend-mode: ${cs.mixBlendMode}`);
+    if (cs.opacity !== "1") lines.push(`- opacity: ${cs.opacity}`);
+    const marks = Array.from(el.attributes)
+      .filter((a) => a.name.startsWith("data-dark-inverter"))
+      .map((a) => `${a.name}="${diagTrim(a.value, 40)}"`);
+    lines.push(`- extension marks: ${marks.length ? marks.join(" ") : "none"}`);
+    return lines.join("\n");
+  }
+
+  function diagFindAll(selector) {
+    try {
+      return Array.from(document.querySelectorAll(selector));
+    } catch {
+      return null;
+    }
+  }
+
+  async function buildDiagnosticReport() {
+    const out = [];
+    const manifest = chrome.runtime.getManifest();
+    const state = getPageState();
+    let stored = {};
+    try {
+      stored = await chrome.storage.local.get(["darkSites", "contrastLevel", "autoContrast", "smartIcons"]);
+    } catch {
+      // Storage unavailable; report what we have
+    }
+    const entry = matcher.resolveSiteEntry ? matcher.resolveSiteEntry(stored.darkSites || [], location.href) : null;
+
+    out.push("# Dark Inverter diagnostic log");
+    out.push(`- extension: ${manifest.name} ${manifest.version}`);
+    out.push(`- page: ${location.origin}${location.pathname}`);
+    out.push(`- browser: ${navigator.userAgent}`);
+    out.push(`- viewport: ${innerWidth}×${innerHeight} @${devicePixelRatio}x · OS prefers ${matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"}`);
+    out.push(`- generated: ${new Date().toISOString()}`);
+
+    out.push("\n## Settings");
+    if (entry) {
+      out.push(`- site rule: \`${entry.pattern}\` · mode ${entry.mode} · skip-if-already-themed ${entry.detect !== false}`);
+      if (entry.excludes && entry.excludes.length) out.push(`- excludes: ${entry.excludes.join(", ")}`);
+    } else {
+      out.push("- site rule: none (extension is off for this page)");
+    }
+    out.push(`- contrast: ${contrastLevel} (global ${stored.contrastLevel ?? "AAA"}${entry && entry.contrast != null ? `, site ${entry.contrast}` : ""})`);
+    out.push(`- smart icons: ${smartIcons}`);
+    out.push(`- bundled site fixes: ${currentSiteFixes ? "yes" : "none"}`);
+
+    out.push("\n## Engine state");
+    out.push(`- running mode: ${state.mode} · target theme: ${state.theme}`);
+    const detection = dynamicEngine && dynamicEngine.getLastDetection ? dynamicEngine.getLastDetection() : null;
+    if (detection) {
+      out.push(`- page theme detection: ${detection.dark ? "dark" : "light"} (${detection.decided ? "decided" : "undecided"}, ${detection.reason})`);
+    }
+    if (currentMode === "dynamic" && dynamicEngine && dynamicEngine.getStats) {
+      const s = dynamicEngine.getStats();
+      out.push(`- stylesheets: ${s.sources} seen, ${s.rewritten} rewritten, ${s.pending} loading, ${s.failed.length} failed`);
+      for (const f of s.failed) out.push(`  - failed: ${diagStripUrl(f.href)} (${diagTrim(f.error, 80)})`);
+      out.push(`- shadow roots: ${s.shadowRoots} · adopted-sheet roots: ${s.adoptedRoots}`);
+      out.push(`- rewrites: ${s.inlineRewrites} inline styles, ${s.svgAttrRewrites} SVG attributes, ${s.contrastFixes} contrast fixes`);
+      const inverted = document.querySelectorAll('[data-dark-inverter-img="invert"]').length;
+      out.push(`- smart-icon inversions: ${inverted}`);
+    } else if (currentMode === "invert") {
+      out.push("- note: Invert mode filters <html>; computed colors below are before that filter");
+    }
+    out.push(`- has <canvas>: ${document.querySelector("canvas") ? "yes" : "no"} · <video>: ${document.querySelector("video") ? "yes" : "no"} · iframes: ${document.querySelectorAll("iframe").length}`);
+
+    out.push("\n## Element overrides");
+    const elementBlocks = [];
+    const lastPick = typeof window.__darkInverterLastPick === "string" ? window.__darkInverterLastPick : "";
+    if (lastPick) {
+      const found = diagFindAll(lastPick);
+      if (found && found[0]) elementBlocks.push(diagDescribeElement(found[0], `Last picked element: \`${lastPick}\``));
+      else elementBlocks.push(`### Last picked element: \`${lastPick}\`\n- no longer on the page`);
+    }
+    if (!currentOverrides.length) out.push("- none for this page");
+    for (const o of currentOverrides) {
+      if (!o || typeof o.selector !== "string") continue;
+      const found = diagFindAll(o.selector);
+      const count = found === null ? "invalid selector" : `${found.length} match${found.length === 1 ? "" : "es"}`;
+      out.push(`- \`${o.selector}\` · ${o.action || "invert"} · ${o.enabled ? "on" : "off"} · ${count}`);
+      if (!found) continue;
+      for (const el of found.slice(0, DIAG_PER_SELECTOR)) {
+        if (elementBlocks.length >= DIAG_MAX_ELEMENTS) break;
+        elementBlocks.push(diagDescribeElement(el, `Override \`${o.selector}\``));
+      }
+    }
+
+    if (elementBlocks.length) {
+      out.push("\n## Elements");
+      out.push(elementBlocks.join("\n\n"));
+    }
+
+    if (diagNotes.length) {
+      out.push("\n## Recent extension errors");
+      for (const n of diagNotes) out.push(`- ${n}`);
+    }
+
+    out.push("\n## What I see / what I tried");
+    out.push("- Problem: ");
+    out.push("- Tried in DevTools (and whether it worked): ");
+    return out.join("\n");
+  }
+
   function getPageState() {
     let theme = "off";
     if (currentMode === "dynamic" && dynamicEngine) theme = dynamicEngine.getTargetTheme();
@@ -1211,6 +1406,13 @@
     if (msg?.type === "override-stats") {
       sendResponse(computeOverrideStats());
       return false;
+    }
+    if (msg?.type === "diagnose") {
+      buildDiagnosticReport().then(
+        (text) => sendResponse({ ok: true, text }),
+        (err) => sendResponse({ ok: false, error: String((err && err.message) || err) })
+      );
+      return true;
     }
   });
 
