@@ -150,13 +150,10 @@
   let overrideStyleEl = null;
 
   function buildOverrideCss() {
-    const scope = ':is(html[data-dark-inverter-dynamic="dark"], html[data-dark-inverter-dynamic="light"])';
-    return [
-      `${scope} [data-dark-inverter-override="invert"] { filter: invert(1) hue-rotate(180deg) !important; }`,
-      `${scope} [data-dark-inverter-override="invert"] :where(${OVERRIDE_MEDIA}) { filter: invert(1) hue-rotate(180deg) !important; }`,
-      // Media nested inside counter-inverted media must not be flipped a third time
-      `${scope} [data-dark-inverter-override="invert"] :where(${OVERRIDE_MEDIA}) :where(${OVERRIDE_MEDIA}) { filter: none !important; }`,
-    ].join("\n");
+	const scope = ':is(html[data-dark-inverter-dynamic="dark"], html[data-dark-inverter-dynamic="light"])';
+	return [
+	  `${scope} [data-dark-inverter-override="invert"] { filter: invert(1) hue-rotate(180deg) !important; }`,
+	].join("\n");
   }
 
   function ensureOverrideStyle() {
