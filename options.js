@@ -56,10 +56,12 @@
   }
 
   function parseExcludes(raw) {
-    return raw
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    return matcher.normalizeExcludes(
+      raw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
   }
 
   function collectAllTags(sites) {
@@ -480,15 +482,25 @@
             done = true;
             const nextSel = input.value.trim();
             if (saveChange && nextSel && nextSel.length <= 512 && nextSel !== item.selector) {
-              const { overrides: fresh = {} } = await chrome.storage.local.get("overrides");
-              if (fresh && !Array.isArray(fresh) && Array.isArray(fresh[origin])) {
-                const target = fresh[origin].find((o) => o && o.selector === item.selector);
-                const duplicate = fresh[origin].some((o) => o && o.selector === nextSel);
-                if (target && !duplicate) {
-                  target.selector = nextSel;
-                  await chrome.storage.local.set({ overrides: fresh });
-                  return;
+              let validSelector = true;
+              try {
+                document.createDocumentFragment().querySelector(nextSel);
+              } catch {
+                validSelector = false;
+              }
+              if (validSelector) {
+                const { overrides: fresh = {} } = await chrome.storage.local.get("overrides");
+                if (fresh && !Array.isArray(fresh) && Array.isArray(fresh[origin])) {
+                  const target = fresh[origin].find((o) => o && o.selector === item.selector);
+                  const duplicate = fresh[origin].some((o) => o && o.selector === nextSel);
+                  if (target && !duplicate) {
+                    target.selector = nextSel;
+                    await chrome.storage.local.set({ overrides: fresh });
+                    return;
+                  }
                 }
+              } else {
+                showError(ovErrorEl, "Invalid CSS selector syntax.");
               }
             }
             renderOverrides();

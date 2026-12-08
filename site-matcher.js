@@ -103,14 +103,14 @@
     let scheme = "*:";
     let rest = trimmed;
 
-    const schemeSepIdx = rest.indexOf("://");
-    if (schemeSepIdx !== -1) {
-      const candidateScheme = rest.slice(0, schemeSepIdx).toLowerCase() + ":";
+    const schemeMatch = rest.match(/^([a-zA-Z][a-zA-Z0-9+.-]*|\*):\/\//);
+    if (schemeMatch) {
+      const candidateScheme = schemeMatch[1].toLowerCase() + ":";
       if (!ALLOWED_SCHEMES.has(candidateScheme)) {
         return { ok: false, error: "Only http://, https://, or *:// patterns are supported." };
       }
       scheme = candidateScheme;
-      rest = rest.slice(schemeSepIdx + 3);
+      rest = rest.slice(schemeMatch[0].length);
     } else if (NON_HIERARCHICAL_SCHEME_RE.test(rest)) {
       return { ok: false, error: "Only http://, https://, or domain patterns are supported." };
     }
@@ -155,10 +155,30 @@
 
     let host = authority;
     let port = "";
-    const colonIdx = authority.lastIndexOf(":");
-    if (colonIdx !== -1) {
-      host = authority.slice(0, colonIdx);
-      port = authority.slice(colonIdx + 1);
+    let isIpv6 = false;
+    if (authority.startsWith("[")) {
+      const closeIdx = authority.indexOf("]");
+      if (closeIdx === -1) {
+        return { ok: false, error: "Invalid IPv6 address in pattern." };
+      }
+      host = authority.slice(0, closeIdx + 1).toLowerCase();
+      const afterBracket = authority.slice(closeIdx + 1);
+      if (afterBracket) {
+        if (!afterBracket.startsWith(":")) {
+          return { ok: false, error: "Invalid host name." };
+        }
+        port = afterBracket.slice(1);
+      }
+      isIpv6 = true;
+    } else {
+      const colonIdx = authority.lastIndexOf(":");
+      if (colonIdx !== -1) {
+        host = authority.slice(0, colonIdx);
+        port = authority.slice(colonIdx + 1);
+      }
+    }
+
+    if (port !== "") {
       if (!/^\d{1,5}$/.test(port)) {
         return { ok: false, error: "Invalid port number." };
       }
@@ -166,42 +186,53 @@
       if (portNum < 1 || portNum > 65535) {
         return { ok: false, error: "Port must be between 1 and 65535." };
       }
+      port = String(portNum);
       if ((scheme === "https:" && port === "443") || (scheme === "http:" && port === "80")) {
         port = "";
       }
     }
 
-    host = collapseStars(host.toLowerCase());
-    if (!host || host === "*" || host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
-      return { ok: false, error: "Enter a valid domain or subdomain (e.g. example.com or *.example.com)." };
-    }
+    if (isIpv6) {
+      try {
+        const testScheme = scheme === "*:" ? "https:" : scheme;
+        const parsedIpv6 = new URL(`${testScheme}//${host}${port ? ":" + port : ""}/`);
+        host = parsedIpv6.hostname.toLowerCase();
+      } catch {
+        return { ok: false, error: "Enter a valid IPv6 address." };
+      }
+    } else {
+      host = collapseStars(host.toLowerCase());
+      if (!host || host === "*" || host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
+        return { ok: false, error: "Enter a valid domain or subdomain (e.g. example.com or *.example.com)." };
+      }
 
-    const labels = host.split(".");
-    for (const label of labels) {
-      if (!HOST_LABEL_RE.test(label)) {
-        return { ok: false, error: "Host contains invalid characters." };
+      const labels = host.split(".");
+      for (const label of labels) {
+        if (!HOST_LABEL_RE.test(label)) {
+          return { ok: false, error: "Host contains invalid characters." };
+        }
       }
-    }
 
-    const lastLabel = labels[labels.length - 1];
-    if (lastLabel.includes("*")) {
-      return { ok: false, error: "Top-level domain cannot be a wildcard." };
-    }
+      const lastLabel = labels[labels.length - 1];
+      if (lastLabel.includes("*")) {
+        return { ok: false, error: "Top-level domain cannot be a wildcard." };
+      }
 
-    if (ALL_DIGITS_HOST_RE.test(host)) {
-      if (!isValidIpv4(host)) {
-        return { ok: false, error: "Enter a valid IPv4 address or domain name." };
+      if (ALL_DIGITS_HOST_RE.test(host)) {
+        if (!isValidIpv4(host)) {
+          return { ok: false, error: "Enter a valid IPv4 address or domain name." };
+        }
+      } else if (host.includes("*")) {
+        let lastWildcardIdx = -1;
+        for (let i = 0; i < labels.length; i++) {
+          if (labels[i].includes("*")) lastWildcardIdx = i;
+        }
+        if (labels.length - 1 - lastWildcardIdx < 2) {
+          return { ok: false, error: "Subdomain wildcard must specify a full domain (e.g. *.example.com)." };
+        }
+      } else if (host !== "localhost" && labels.length < 2) {
+        return { ok: false, error: "Enter a full domain (e.g. example.com) or localhost." };
       }
-    } else if (host.includes("*")) {
-      let lastWildcardIdx = -1;
-      for (let i = 0; i < labels.length; i++) {
-        if (labels[i].includes("*")) lastWildcardIdx = i;
-      }
-      if (labels.length - 1 - lastWildcardIdx < 2) {
-        return { ok: false, error: "Subdomain wildcard must specify a full domain (e.g. *.example.com)." };
-      }
-    } else if (host !== "localhost" && labels.length < 2) {
-      return { ok: false, error: "Enter a full domain (e.g. example.com) or localhost." };
     }
 
     try {
@@ -602,8 +633,11 @@
 
       const chromeScheme = parsed.scheme === "*:" ? "*" : parsed.scheme.slice(0, -1);
       const { chromeHost, exactHost } = toChromeMatchHost(parsed.host);
+      const hasExcludes = Array.isArray(site.excludes) && site.excludes.length > 0;
+      const isIpv6Host = parsed.host.startsWith("[");
+      // Skip dark preload shield for excluded paths, Light mode, or patterns Chrome cannot match exactly
       const canPreloadDirectly =
-        exactHost && !parsed.port && !parsed.query && !parsed.hash;
+        exactHost && !isIpv6Host && !parsed.port && !parsed.query && !parsed.hash && !hasExcludes && site.mode !== "light";
 
       if (canPreloadDirectly) {
         if (!parsed.path) {
@@ -633,7 +667,7 @@
   function toggleSubdomainWildcard(patternStr) {
     const parsed = parseSitePattern(patternStr);
     if (!parsed.ok) return patternStr;
-    if (parsed.host === "localhost" || isValidIpv4(parsed.host)) {
+    if (parsed.host === "localhost" || parsed.host.startsWith("[") || isValidIpv4(parsed.host)) {
       return parsed.normalized;
     }
 
@@ -670,6 +704,7 @@
     matchesSiteEntry,
     findMatchingSites,
     isUrlMatched,
+    resolveSiteEntry,
     resolveSiteMode,
     resolveSiteSettings,
     toggleSiteForUrl,

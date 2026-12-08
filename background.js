@@ -69,12 +69,17 @@ async function registerScriptResilient(scriptSpec) {
       const probeId = `${scriptSpec.id}-probe`;
       try {
         await chrome.scripting.registerContentScripts([
-          { ...scriptSpec, id: probeId, matches: [pattern] },
+          { ...scriptSpec, id: probeId, matches: [pattern], persistAcrossSessions: false },
         ]);
-        await chrome.scripting.unregisterContentScripts({ ids: [probeId] });
         validMatches.push(pattern);
       } catch {
         console.warn("[Dark Inverter] Skipping un-registrable match pattern:", pattern);
+      } finally {
+        try {
+          await chrome.scripting.unregisterContentScripts({ ids: [probeId] });
+        } catch {
+          // Already unregistered or registration failed
+        }
       }
     }
     if (validMatches.length > 0) {
@@ -92,7 +97,14 @@ async function syncContentScriptsNow() {
     const { darkSites = [] } = await chrome.storage.local.get("darkSites");
     const { preloadMatches, conditionalMatches } = matcher.buildRegistrationPlan(darkSites);
 
-    await unregisterExistingIds([PRELOAD_SCRIPT_ID, CONDITIONAL_SCRIPT_ID, PAGE_HOOK_SCRIPT_ID]);
+    await unregisterExistingIds([
+      PRELOAD_SCRIPT_ID,
+      CONDITIONAL_SCRIPT_ID,
+      PAGE_HOOK_SCRIPT_ID,
+      `${PRELOAD_SCRIPT_ID}-probe`,
+      `${CONDITIONAL_SCRIPT_ID}-probe`,
+      `${PAGE_HOOK_SCRIPT_ID}-probe`,
+    ]);
 
     const toRegister = [];
     if (preloadMatches.length > 0) {
@@ -151,25 +163,97 @@ function queueSyncContentScripts() {
 
 function isPrivateOrLoopbackHost(hostname) {
   if (!hostname) return true;
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0" || h === "::1" || h === "::") {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!h) return true;
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h === "0.0.0.0" ||
+    h === "::1" ||
+    h === "::"
+  ) {
     return true;
   }
-  // IPv6 link-local (fe80::/10) or unique-local (fc00::/7) or IPv4-mapped (::ffff:)
+  // IPv6 special-use / non-global ranges (loopback, unspecified, IPv4-mapped/compatible, link-local,
+  // site-local, unique-local, multicast, NAT64 well-known, 6to4, discard)
   if (h.includes(":")) {
-    if (/^(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}|::ffff:)/i.test(h)) return true;
+    if (/^(?:fe[89abcdef][0-9a-f]|f[cd][0-9a-f]{2}|ff[0-9a-f]{2}|::|64:ff9b:|2002:|100::)/i.test(h)) {
+      return true;
+    }
     return false;
   }
+  // Single-label intranet/metadata hostnames (e.g. "metadata", "router", "intranet")
+  if (!h.includes(".")) return true;
   const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    if (a === 127 || a === 10 || a === 0) return true;
+    const [a, b, c] = [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3])];
+    if (a === 127 || a === 10 || a === 0 || a >= 224) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0 && c === 0) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
   }
   return false;
+}
+
+const MAX_FETCH_REDIRECTS = 5;
+
+function cancelResponseBody(res) {
+  try {
+    if (res && res.body && typeof res.body.cancel === "function") {
+      res.body.cancel().catch(() => {});
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+/**
+ * Fetches url with manual redirect handling so every redirect hop is verified against
+ * isFetchTargetAllowed BEFORE the request is sent (prevents blind SSRF and status-code oracles).
+ */
+async function fetchWithSafeRedirects(url, tabUrl, controller, label) {
+  let currentUrl = url;
+  for (let hop = 0; hop <= MAX_FETCH_REDIRECTS; hop++) {
+    if (!isFetchTargetAllowed(currentUrl, tabUrl)) {
+      return { ok: false, error: hop === 0 ? `Blocked ${label} URL.` : `Blocked redirected ${label} URL.` };
+    }
+    const res = await fetch(currentUrl, {
+      credentials: "omit",
+      redirect: "manual",
+      signal: controller ? controller.signal : undefined,
+    });
+    // Guard against environments/stubs that still report a redirected res.url
+    if (res.url && !isFetchTargetAllowed(res.url, tabUrl)) {
+      cancelResponseBody(res);
+      return { ok: false, error: `Blocked redirected ${label} URL.` };
+    }
+    const status = res.status;
+    if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
+      const location =
+        res.headers && typeof res.headers.get === "function" ? res.headers.get("location") : null;
+      cancelResponseBody(res);
+      if (!location || hop === MAX_FETCH_REDIRECTS) {
+        return { ok: false, error: `Blocked redirected ${label} URL.` };
+      }
+      try {
+        currentUrl = new URL(location, currentUrl).href;
+      } catch {
+        return { ok: false, error: `Blocked redirected ${label} URL.` };
+      }
+      continue;
+    }
+    if (res.type === "opaqueredirect") {
+      cancelResponseBody(res);
+      return { ok: false, error: `Blocked redirected ${label} URL.` };
+    }
+    return { ok: true, res, finalUrl: res.url || currentUrl };
+  }
+  return { ok: false, error: `Too many redirects for ${label}.` };
 }
 
 function isFetchTargetAllowed(targetUrl, tabUrl) {
@@ -258,24 +342,25 @@ async function fetchImageForClassification(url, tabUrl) {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS) : null;
   try {
-    const res = await fetch(url, {
-      credentials: "omit",
-      signal: controller ? controller.signal : undefined,
-    });
-    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
-    if (res.url && !isFetchTargetAllowed(res.url, tabUrl)) {
-      return { ok: false, error: "Blocked redirected image URL." };
+    const fetched = await fetchWithSafeRedirects(url, tabUrl, controller, "image");
+    if (!fetched.ok) return fetched;
+    const { res } = fetched;
+    if (!res.ok) {
+      cancelResponseBody(res);
+      return { ok: false, error: "Image fetch failed." };
     }
     const contentType = res.headers && typeof res.headers.get === "function"
       ? (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase()
       : "";
     if (!IMAGE_TYPES.has(contentType)) {
+      cancelResponseBody(res);
       return { ok: false, error: "Response is not a supported image." };
     }
     const contentLength = res.headers && typeof res.headers.get === "function"
       ? Number(res.headers.get("content-length") || "0")
       : 0;
     if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+      cancelResponseBody(res);
       return { ok: false, error: "Image exceeds size limit." };
     }
     const bytes = await readBoundedBytes(res, MAX_IMAGE_BYTES, controller);
@@ -294,23 +379,23 @@ async function fetchExternalStylesheet(url, tabUrl) {
   }
   if (cssCache.has(url)) {
     const cached = cssCache.get(url);
+    if (!isFetchTargetAllowed(cached.finalUrl, tabUrl)) {
+      return { ok: false, error: "Blocked redirected stylesheet URL." };
+    }
     cssCache.delete(url);
     cssCache.set(url, cached);
-    return { ok: true, css: cached };
+    return { ok: true, css: cached.css };
   }
 
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), CSS_FETCH_TIMEOUT_MS) : null;
   try {
-    const res = await fetch(url, {
-      credentials: "omit",
-      signal: controller ? controller.signal : undefined,
-    });
-    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
-
-    // Verify post-redirect URL did not redirect onto loopback/private network
-    if (res.url && !isFetchTargetAllowed(res.url, tabUrl)) {
-      return { ok: false, error: "Blocked redirected stylesheet URL." };
+    const fetched = await fetchWithSafeRedirects(url, tabUrl, controller, "stylesheet");
+    if (!fetched.ok) return fetched;
+    const { res, finalUrl } = fetched;
+    if (!res.ok) {
+      cancelResponseBody(res);
+      return { ok: false, error: "Stylesheet fetch failed." };
     }
 
     // Require text/css MIME type so HTML/JSON endpoints cannot be reflected into page DOM
@@ -318,6 +403,7 @@ async function fetchExternalStylesheet(url, tabUrl) {
       ? (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase()
       : "";
     if (contentType !== "text/css") {
+      cancelResponseBody(res);
       return { ok: false, error: "Response is not text/css." };
     }
 
@@ -325,6 +411,7 @@ async function fetchExternalStylesheet(url, tabUrl) {
       ? Number(res.headers.get("content-length") || "0")
       : 0;
     if (Number.isFinite(contentLength) && contentLength > MAX_CSS_BYTES) {
+      cancelResponseBody(res);
       return { ok: false, error: "Stylesheet exceeds size limit." };
     }
 
@@ -332,11 +419,20 @@ async function fetchExternalStylesheet(url, tabUrl) {
     if (text === null) {
       return { ok: false, error: "Stylesheet exceeds size limit." };
     }
-    if (cssCache.size >= MAX_CSS_CACHE_ENTRIES) {
-      const oldestKey = cssCache.keys().next().value;
-      cssCache.delete(oldestKey);
+    // Never cache private/loopback stylesheet bodies under a shared URL key
+    let finalIsPrivate = true;
+    try {
+      finalIsPrivate = isPrivateOrLoopbackHost(new URL(finalUrl).hostname);
+    } catch {
+      finalIsPrivate = true;
     }
-    cssCache.set(url, text);
+    if (!finalIsPrivate) {
+      if (cssCache.size >= MAX_CSS_CACHE_ENTRIES) {
+        const oldestKey = cssCache.keys().next().value;
+        cssCache.delete(oldestKey);
+      }
+      cssCache.set(url, { css: text, finalUrl });
+    }
     return { ok: true, css: text };
   } catch (err) {
     return { ok: false, error: err?.message || "Fetch failed." };
@@ -474,58 +570,80 @@ chrome.commands.onCommand.addListener(async (command) => {
   await toggleDarkForTab(tab);
 });
 
+function getValidatedTopFrameUrl(sender) {
+  if (!sender || sender.frameId !== 0) return null;
+  const tabUrl = sender.tab?.url;
+  if (!matcher.isHttpUrl(tabUrl)) return null;
+  if (sender.url) {
+    if (!matcher.isHttpUrl(sender.url)) return null;
+    try {
+      if (new URL(sender.url).origin !== new URL(tabUrl).origin) return null;
+    } catch {
+      return null;
+    }
+    return sender.url;
+  }
+  return tabUrl;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "fetch-css") {
-    if (sender.frameId !== undefined && sender.frameId !== 0) {
+    const pageUrl = getValidatedTopFrameUrl(sender);
+    if (!pageUrl) {
       sendResponse({ ok: false, error: "CSS fetch is only allowed from the top frame." });
       return false;
     }
-    if (!matcher.isHttpUrl(sender.tab?.url) || !matcher.isHttpUrl(msg.url)) {
+    if (!matcher.isHttpUrl(msg.url)) {
       sendResponse({ ok: false, error: "Invalid CSS fetch URL." });
       return false;
     }
     (async () => {
-      const { darkSites = [] } = await chrome.storage.local.get("darkSites");
-      const siteMode = matcher.resolveSiteMode(darkSites, sender.tab.url);
-      if (siteMode !== "dynamic" && siteMode !== "light") {
-        sendResponse({ ok: false, error: "Dynamic mode is not enabled for this tab." });
-        return;
+      try {
+        const { darkSites = [] } = await chrome.storage.local.get("darkSites");
+        const siteMode = matcher.resolveSiteMode(darkSites, pageUrl);
+        if (siteMode !== "dynamic" && siteMode !== "light") {
+          sendResponse({ ok: false, error: "Dynamic mode is not enabled for this tab." });
+          return;
+        }
+        const res = await fetchExternalStylesheet(msg.url, pageUrl);
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "CSS fetch failed." });
       }
-      const res = await fetchExternalStylesheet(msg.url, sender.tab.url);
-      sendResponse(res);
     })();
     return true;
   }
 
   if (msg?.type === "fetch-image") {
-    if (sender.frameId !== undefined && sender.frameId !== 0) {
+    const pageUrl = getValidatedTopFrameUrl(sender);
+    if (!pageUrl) {
       sendResponse({ ok: false, error: "Image fetch is only allowed from the top frame." });
       return false;
     }
-    if (!matcher.isHttpUrl(sender.tab?.url) || !matcher.isHttpUrl(msg.url)) {
+    if (!matcher.isHttpUrl(msg.url)) {
       sendResponse({ ok: false, error: "Invalid image fetch URL." });
       return false;
     }
     (async () => {
-      const { darkSites = [], smartIcons } = await chrome.storage.local.get(["darkSites", "smartIcons"]);
-      const siteMode = matcher.resolveSiteMode(darkSites, sender.tab.url);
-      if ((siteMode !== "dynamic" && siteMode !== "light") || smartIcons === false) {
-        sendResponse({ ok: false, error: "Smart icons are not enabled for this tab." });
-        return;
+      try {
+        const { darkSites = [], smartIcons } = await chrome.storage.local.get(["darkSites", "smartIcons"]);
+        const siteMode = matcher.resolveSiteMode(darkSites, pageUrl);
+        if ((siteMode !== "dynamic" && siteMode !== "light") || smartIcons === false) {
+          sendResponse({ ok: false, error: "Smart icons are not enabled for this tab." });
+          return;
+        }
+        sendResponse(await fetchImageForClassification(msg.url, pageUrl));
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Image fetch failed." });
       }
-      sendResponse(await fetchImageForClassification(msg.url, sender.tab.url));
     })();
     return true;
   }
 
   if (msg?.type === "picked") {
-    if (sender.frameId !== undefined && sender.frameId !== 0) {
+    const tabUrl = getValidatedTopFrameUrl(sender);
+    if (!tabUrl) {
       sendResponse({ ok: false, error: "Element picker only runs in the top frame." });
-      return false;
-    }
-    const tabUrl = sender.tab?.url;
-    if (!matcher.isHttpUrl(tabUrl)) {
-      sendResponse({ ok: false, error: "Unsupported tab URL." });
       return false;
     }
     const selector = typeof msg.selector === "string" ? msg.selector.trim() : "";

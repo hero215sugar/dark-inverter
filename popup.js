@@ -19,6 +19,16 @@
   const ruleInfoEl = document.getElementById("ruleInfo");
 
   let selectedMode = "dynamic";
+  let refreshSeq = 0;
+  let delayedRefreshTimer = null;
+
+  function scheduleRefresh(delayMs = 250) {
+    if (delayedRefreshTimer) clearTimeout(delayedRefreshTimer);
+    delayedRefreshTimer = setTimeout(() => {
+      delayedRefreshTimer = null;
+      refreshState();
+    }, delayMs);
+  }
 
   function setSwitchVisual(btn, isOn) {
     btn.classList.toggle("on", isOn);
@@ -55,11 +65,14 @@
   }
 
   async function refreshState() {
+    const seq = ++refreshSeq;
     const stored = await chrome.storage.local.get(["darkSites", "contrastLevel", "autoContrast"]);
+    if (seq !== refreshSeq) return;
     const darkSites = stored.darkSites || [];
     setContrastVisual(matcher.resolveContrastLevel(stored));
 
     const tab = await getActiveTab();
+    if (seq !== refreshSeq) return;
     if (!tab?.url || !matcher.isHttpUrl(tab.url)) {
       toggleBtn.disabled = true;
       modeDynamicBtn.disabled = true;
@@ -82,20 +95,22 @@
     const active = matched.length > 0;
     setSwitchVisual(toggleBtn, active);
 
-    const settings = matcher.resolveSiteSettings(darkSites, tab.url);
+    const best = matcher.resolveSiteEntry ? matcher.resolveSiteEntry(darkSites, tab.url) : matched[0] || null;
+    const settings = best ? { mode: best.mode, detect: best.detect } : null;
     setModeVisual(settings ? settings.mode : selectedMode);
     detectBtn.disabled = !active;
     setSwitchVisual(detectBtn, settings ? settings.detect : true);
 
     const origin = new URL(tab.url).origin;
     const hints = [];
-    if (active && matched.every((m) => m.pattern !== origin)) {
-      hints.push(`Rule: ${matched[0].pattern}`);
+    if (active && best && best.pattern !== origin) {
+      hints.push(`Rule: ${best.pattern}`);
     }
     // Report when the page was left untouched because it already has the wanted theme
     if (active && tab.id) {
       try {
         const state = await chrome.tabs.sendMessage(tab.id, { type: "page-state" });
+        if (seq !== refreshSeq) return;
         if (state && state.ok && state.theme === "skip") {
           hints.push(
             state.siteMode === "light"
@@ -111,6 +126,7 @@
     if (active && tab.id) {
       try {
         const stats = await chrome.tabs.sendMessage(tab.id, { type: "override-stats" });
+        if (seq !== refreshSeq) return;
         if (stats && stats.ok && stats.totalRules > 0) {
           hints.push(
             `Overrides: ${stats.matchedElements} el (${stats.activeRules}/${stats.totalRules} rules)`
@@ -120,6 +136,7 @@
         // Content script not attached yet
       }
     }
+    if (seq !== refreshSeq) return;
     setRuleHint(hints.join(" · "));
   }
 
@@ -131,6 +148,7 @@
     const updated = matcher.toggleSiteForUrl(darkSites, tab.url, selectedMode);
     await chrome.storage.local.set({ darkSites: updated });
     await refreshState();
+    scheduleRefresh(300);
   });
 
   async function onSelectMode(mode) {
@@ -141,6 +159,7 @@
     const updated = matcher.setSiteModeForUrl(darkSites, tab.url, mode);
     await chrome.storage.local.set({ darkSites: updated });
     await refreshState();
+    scheduleRefresh(300);
   }
 
   modeDynamicBtn.addEventListener("click", () => onSelectMode("dynamic"));
@@ -153,10 +172,12 @@
     const { darkSites = [] } = await chrome.storage.local.get("darkSites");
     const settings = matcher.resolveSiteSettings(darkSites, tab.url);
     if (!settings) return;
-    const updated = matcher.setSiteDetectForUrl(darkSites, tab.url, !settings.detect);
+    const nextDetect = !settings.detect;
+    setSwitchVisual(detectBtn, nextDetect);
+    const updated = matcher.setSiteDetectForUrl(darkSites, tab.url, nextDetect);
     await chrome.storage.local.set({ darkSites: updated });
     // Give the tab a moment to re-apply before reading its state
-    setTimeout(refreshState, 300);
+    scheduleRefresh(300);
   });
 
   for (const [level, btn] of Object.entries(contrastBtns)) {
@@ -236,16 +257,31 @@
             return el;
           }
 
-          function getSelector(el) {
-            if (el.id) return `#${CSS.escape(el.id)}`;
+          function isUniqueSelector(sel, targetEl) {
+            if (!sel || sel.length > 512) return false;
+            try {
+              const matches = document.querySelectorAll(sel);
+              return matches.length === 1 && matches[0] === targetEl;
+            } catch {
+              return false;
+            }
+          }
+
+          function buildSelector(targetEl, includeClasses) {
+            if (targetEl.id) {
+              const byId = `#${CSS.escape(targetEl.id)}`;
+              if (byId.length <= 512) return byId;
+            }
             const parts = [];
+            let el = targetEl;
             while (el && el !== document.body && el !== document.documentElement) {
               if (el.id) {
-                parts.unshift(`#${CSS.escape(el.id)}`);
+                const byId = `#${CSS.escape(el.id)}`;
+                parts.unshift(byId);
                 break;
               }
               let part = el.tagName.toLowerCase();
-              if (el.classList.length) {
+              if (includeClasses && el.classList.length) {
                 part += "." + CSS.escape(el.classList[0]);
               }
               const parent = el.parentElement;
@@ -258,9 +294,19 @@
                 }
               }
               parts.unshift(part);
+              const candidate = parts.join(" > ");
+              if (isUniqueSelector(candidate, targetEl)) return candidate;
               el = parent;
             }
             return parts.join(" > ");
+          }
+
+          function getSelector(targetEl) {
+            const withClass = buildSelector(targetEl, true);
+            if (withClass && withClass.length <= 512) return withClass;
+            const tagOnly = buildSelector(targetEl, false);
+            if (tagOnly && tagOnly.length <= 512) return tagOnly;
+            return withClass;
           }
 
           function positionBox(target) {
@@ -297,11 +343,21 @@
             const selector = getSelector(target);
             cleanup();
             if (selector) {
-              chrome.runtime.sendMessage({
-                type: "picked",
-                selector,
-                tag: target.tagName.toLowerCase(),
-              });
+              chrome.runtime.sendMessage(
+                {
+                  type: "picked",
+                  selector,
+                  tag: target.tagName.toLowerCase(),
+                },
+                (res) => {
+                  if (chrome.runtime.lastError || (res && !res.ok)) {
+                    console.warn(
+                      "[Dark Inverter] Failed to save picked element:",
+                      res?.error || chrome.runtime.lastError?.message || "Unknown error"
+                    );
+                  }
+                }
+              );
             }
           };
 
@@ -329,6 +385,13 @@
 
   manageBtn.addEventListener("click", async () => {
     await chrome.runtime.openOptionsPage();
+  });
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes.darkSites || changes.contrastLevel || changes.overrides) {
+      scheduleRefresh(150);
+    }
   });
 
   refreshState();
