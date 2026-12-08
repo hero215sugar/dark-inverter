@@ -21,7 +21,22 @@
     ["outline-color", "ring"],
     ["fill", "text"],
     ["stroke", "border"],
+    ["stop-color", "bg"],
+    ["flood-color", "bg"],
   ];
+
+  // SVG presentation attributes (fill="#000" etc.) are rewritten through a per-element custom property
+  // and a zero-specificity rule: it beats the attribute (which counts as specificity-0 author CSS placed
+  // first) yet still loses to every page rule, so :hover/state rules keep working. Fully reversible.
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const SVG_COLOR_ATTRS = ["fill", "stroke", "stop-color", "flood-color"];
+  const SVG_ATTR_SELECTOR = "[fill], [stroke], [stop-color], [flood-color]";
+  const SVG_SKIP_VALUES = new Set(["none", "currentcolor", "inherit", "transparent", "context-fill", "context-stroke"]);
+  const SVG_ICON_MAX_PX = 40; // smaller side at or below this: glyph/icon (text role); above: artwork (bg role)
+  const MAX_SVG_SCAN = 3000;
+  const SVG_RULES_CSS = SVG_COLOR_ATTRS.map(
+    (a) => `:where([data-dark-inverter-${a}]) { ${a}: var(--dark-inverter-${a}); }`
+  ).join("\n");
 
   const TEXT_INPUT_TYPES = new Set([
     "", "text", "search", "email", "url", "tel", "password", "number", "date", "time", "datetime-local",
@@ -42,6 +57,7 @@
         ':where(html[data-dark-inverter-dynamic="light"] a) { color: #174bbe; }',
         ':where(html[data-dark-inverter-dynamic="light"] input, html[data-dark-inverter-dynamic="light"] textarea, html[data-dark-inverter-dynamic="light"] select) { background-color: #ffffff; color: #171717; caret-color: #171717; border-color: #cccccc; }',
         ':where(html[data-dark-inverter-dynamic="light"] input::placeholder, html[data-dark-inverter-dynamic="light"] textarea::placeholder) { color: #575757; opacity: 1; }',
+        SVG_RULES_CSS,
       ].join("\n");
     }
     return [
@@ -51,6 +67,7 @@
       ':where(html[data-dark-inverter-dynamic="dark"] a) { color: #7cb4ff; }',
       ':where(html[data-dark-inverter-dynamic="dark"] input, html[data-dark-inverter-dynamic="dark"] textarea, html[data-dark-inverter-dynamic="dark"] select) { background-color: #1e1e1e; color: #e4e4e4; caret-color: #e4e4e4; border-color: #3a3a3a; }',
       ':where(html[data-dark-inverter-dynamic="dark"] input::placeholder, html[data-dark-inverter-dynamic="dark"] textarea::placeholder) { color: #ababab; opacity: 1; }',
+      SVG_RULES_CSS,
     ].join("\n");
   }
 
@@ -115,6 +132,8 @@
     const ownSheets = new WeakSet(); // override sheets created by this engine
     const adoptedRoots = new Set(); // Document / ShadowRoot whose adoptedStyleSheets we modified
     const ownStyleState = new WeakMap(); // Element -> style attribute right after our last inline write
+    const savedSvgAttrs = new Map(); // SVG Element -> Map<attr, source attribute value we rewrote>
+    let svgRuleRoots = new WeakSet(); // shadow roots that received the SVG attribute rules
 
     function isGuardOn() {
       return contrastLevel !== "off";
@@ -646,6 +665,9 @@
       for (const el of Array.from(savedContrastColors.keys())) {
         if (isProtectedElement(el)) restoreContrastForElement(el);
       }
+      for (const el of Array.from(savedSvgAttrs.keys())) {
+        if (isProtectedElement(el)) restoreSvgForElement(el);
+      }
     }
 
     function rewriteInlineStyles(root) {
@@ -727,6 +749,148 @@
         return ownStyleState.has(el) && ownStyleState.get(el) === el.getAttribute("style");
       } catch {
         return false;
+      }
+    }
+
+    function svgRoleFor(attr, iconLike) {
+      if (attr === "stop-color" || attr === "flood-color") return "bg";
+      if (attr === "stroke") return iconLike ? "text" : "border";
+      return iconLike ? "text" : "bg";
+    }
+
+    /** Icons/glyphs (small side <= 40px, or not laid out, e.g. sprite <symbol>s) use the text role. */
+    function isIconLikeSvg(el, sizeCache) {
+      const owner = (typeof el.closest === "function" && el.closest("svg")) || el;
+      if (sizeCache.has(owner)) return sizeCache.get(owner);
+      let iconLike = true;
+      try {
+        if (typeof owner.getBoundingClientRect === "function") {
+          const r = owner.getBoundingClientRect();
+          if (r && r.width > 0 && r.height > 0) iconLike = Math.min(r.width, r.height) <= SVG_ICON_MAX_PX;
+        }
+      } catch {
+        // Keep the default
+      }
+      sizeCache.set(owner, iconLike);
+      return iconLike;
+    }
+
+    /** The document gets the SVG rules from the base style; shadow roots need their own copy. */
+    function ensureSvgRulesIn(el) {
+      let rootNode = null;
+      try {
+        rootNode = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+      } catch {
+        rootNode = null;
+      }
+      if (!rootNode || rootNode.nodeType !== 11 || svgRuleRoots.has(rootNode)) return;
+      svgRuleRoots.add(rootNode);
+      const st = d.createElement("style");
+      st.setAttribute("data-dark-inverter-dynamic", "1");
+      st.textContent = SVG_RULES_CSS;
+      try {
+        rootNode.appendChild(st);
+        injectedShadowStyles.add(st);
+      } catch {
+        // Ignore
+      }
+    }
+
+    function clearSvgAttr(el, attr) {
+      el.style.removeProperty(`--dark-inverter-${attr}`);
+      el.removeAttribute(`data-dark-inverter-${attr}`);
+    }
+
+    function restoreSvgForElement(el) {
+      const saved = savedSvgAttrs.get(el);
+      if (!saved) return;
+      for (const attr of saved.keys()) clearSvgAttr(el, attr);
+      savedSvgAttrs.delete(el);
+      markOwnStyle(el);
+    }
+
+    function restoreSvgAttributes() {
+      for (const el of Array.from(savedSvgAttrs.keys())) restoreSvgForElement(el);
+      savedSvgAttrs.clear();
+    }
+
+    /** Batched read (attributes + one layout read per <svg>) then write pass over SVG color attributes. */
+    function rewriteSvgAttributes(root) {
+      if (!active || !root || targetTheme === "skip") return;
+      const targets = [];
+      if (root.nodeType === 1 && typeof root.matches === "function" && root.matches(SVG_ATTR_SELECTOR)) {
+        targets.push(root);
+      }
+      if (typeof root.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll(SVG_ATTR_SELECTOR)) {
+          if (targets.length >= MAX_SVG_SCAN) break;
+          targets.push(el);
+        }
+      }
+      // Elements we rewrote whose attribute the page has since removed no longer match the selector
+      if (savedSvgAttrs.size > 0) {
+        const listed = new Set(targets);
+        for (const el of Array.from(savedSvgAttrs.keys())) {
+          if (listed.has(el)) continue;
+          if (el.isConnected === false) {
+            savedSvgAttrs.delete(el);
+          } else if (el === root || (typeof root.contains === "function" && root.contains(el))) {
+            targets.push(el);
+          }
+        }
+      }
+      if (targets.length === 0) return;
+
+      const sizeCache = new Map();
+      const writes = [];
+      for (const el of targets) {
+        if (!el || el.namespaceURI !== SVG_NS) continue;
+        if (isProtectedElement(el)) {
+          if (savedSvgAttrs.has(el)) writes.push({ el, restore: true });
+          continue;
+        }
+        const saved = savedSvgAttrs.get(el);
+        for (const attr of SVG_COLOR_ATTRS) {
+          const src = el.getAttribute(attr);
+          const prev = saved ? saved.get(attr) : undefined;
+          if (prev !== undefined && prev === src) continue; // already rewritten from this exact value
+          const value = src === null ? "" : src.trim();
+          const lower = value.toLowerCase();
+          let next = null;
+          if (value && !SVG_SKIP_VALUES.has(lower) && !lower.startsWith("url(") && !lower.startsWith("var(")) {
+            const role = svgRoleFor(attr, isIconLikeSvg(el, sizeCache));
+            const out = colorEngine.transformValueColors(value, role, targetTheme, cssOpts());
+            if (out && out !== value) next = out;
+          }
+          if (next !== null) writes.push({ el, attr, src, next });
+          else if (prev !== undefined) writes.push({ el, attr, clear: true });
+        }
+      }
+
+      for (const w of writes) {
+        const el = w.el;
+        if (w.restore) {
+          restoreSvgForElement(el);
+          continue;
+        }
+        let saved = savedSvgAttrs.get(el);
+        if (w.clear) {
+          clearSvgAttr(el, w.attr);
+          if (saved) {
+            saved.delete(w.attr);
+            if (saved.size === 0) savedSvgAttrs.delete(el);
+          }
+        } else {
+          if (!saved) {
+            saved = new Map();
+            savedSvgAttrs.set(el, saved);
+          }
+          el.style.setProperty(`--dark-inverter-${w.attr}`, w.next);
+          el.setAttribute(`data-dark-inverter-${w.attr}`, "");
+          saved.set(w.attr, w.src);
+          ensureSvgRulesIn(el);
+        }
+        markOwnStyle(el);
       }
     }
 
@@ -930,6 +1094,7 @@
       }
       for (const st of injectedShadowStyles) st.remove();
       injectedShadowStyles.clear();
+      svgRuleRoots = new WeakSet();
     }
 
     /** Applies theme preferences; returns true when they changed. */
@@ -959,6 +1124,7 @@
       invalidateProcessedSources();
       restoreContrastFixes();
       restoreInlineStyles();
+      restoreSvgAttributes();
     }
 
     async function enable({ contrastLevel: level = "AAA", theme, detect, hints } = {}) {
@@ -983,6 +1149,7 @@
       if (d.body) {
         restoreProtectedElements();
         rewriteInlineStyles(d.body);
+        rewriteSvgAttributes(d.body);
         if (isGuardOn()) {
           runAutoContrast(d.body);
         } else {
@@ -1015,6 +1182,7 @@
         runId++;
         invalidateProcessedSources();
         restoreInlineStyles();
+        restoreSvgAttributes();
         rescanStylesheets = true;
         roots = null;
       }
@@ -1043,6 +1211,7 @@
       const targetRoots = Array.isArray(roots) && roots.length > 0 ? roots : d.body ? [d.body] : [];
       for (const r of targetRoots) {
         rewriteInlineStyles(r);
+        rewriteSvgAttributes(r);
       }
       if (isGuardOn()) {
         for (const r of targetRoots) {
@@ -1072,6 +1241,7 @@
       await processStylesheetsInRoot(shadowRoot, myRunId, true);
       if (myRunId !== runId || !active) return;
       rewriteInlineStyles(shadowRoot);
+      rewriteSvgAttributes(shadowRoot);
       if (isGuardOn()) {
         runAutoContrast(shadowRoot);
       }
@@ -1097,9 +1267,11 @@
         s.remove();
       }
       injectedShadowStyles.clear();
+      svgRuleRoots = new WeakSet();
       removeAdoptedOverrides();
       restoreContrastFixes();
       restoreInlineStyles();
+      restoreSvgAttributes();
     }
 
     return {

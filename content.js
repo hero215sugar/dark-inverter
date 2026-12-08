@@ -58,7 +58,7 @@
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ["class", "style", "hidden", "open"],
+    attributeFilter: ["class", "style", "hidden", "open", "fill", "stroke", "stop-color", "flood-color"],
   };
   // Attribute/text churn (hover classes, clocks, carousels) is rate limited: after this many
   // re-check batches inside the window, attribute changes are ignored until it ends, then one

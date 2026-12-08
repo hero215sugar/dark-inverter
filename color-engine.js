@@ -72,6 +72,8 @@
     ["column-rule-color", "border"],
     ["fill", "text"],
     ["stroke", "border"],
+    ["stop-color", "bg"],
+    ["flood-color", "bg"],
     ["border", "border"],
     ["border-color", "border"],
     ["border-top", "border"],
