@@ -296,32 +296,80 @@
     return (lighter + 0.05) / (darker + 0.05);
   }
 
-  function ensureContrast(fg, bg, minRatio = 4.5) {
-    if (contrastRatio(fg, bg) >= minRatio) {
-      return { r: fg.r, g: fg.g, b: fg.b, a: fg.a ?? 1 };
+  /** Alpha-composites fg over an opaque bg (source-over), returning an opaque color. */
+  function compositeOver(fg, bg) {
+    const a = fg.a ?? 1;
+    return {
+      r: Math.round(fg.r * a + bg.r * (1 - a)),
+      g: Math.round(fg.g * a + bg.g * (1 - a)),
+      b: Math.round(fg.b * a + bg.b * (1 - a)),
+      a: 1,
+    };
+  }
+
+  /** Contrast of a possibly translucent foreground as actually rendered over an opaque background. */
+  function effectiveContrast(fg, bg) {
+    const a = fg.a ?? 1;
+    return contrastRatio(a < 1 ? compositeOver(fg, bg) : fg, bg);
+  }
+
+  // Bisects HSL lightness from `fromL` toward `toL` (0 = black, 1 = white) for the smallest change
+  // that reaches minRatio. Relative luminance is monotonic in HSL lightness at fixed hue/saturation.
+  function searchLightness(h, s, alpha, fromL, toL, bg, minRatio) {
+    const extreme = { ...hslToRgb(h, s, toL), a: alpha };
+    const extremeRatio = effectiveContrast(extreme, bg);
+    if (extremeRatio < minRatio) {
+      return { ok: false, color: extreme, ratio: extremeRatio, delta: Math.abs(toL - fromL) };
     }
-    const { h, s, l } = rgbToHsl(fg.r, fg.g, fg.b);
-    const bgLum = relativeLuminance(bg.r, bg.g, bg.b);
-    const goLighter = bgLum < 0.5;
-
-    let lo = goLighter ? l : 0;
-    let hi = goLighter ? 1 : l;
-    let best = hslToRgb(h, s, goLighter ? 1 : 0);
-
-    for (let i = 0; i < 14; i++) {
-      const mid = (lo + hi) / 2;
-      const candidate = hslToRgb(h, s, mid);
-      const ratio = contrastRatio(candidate, bg);
+    let near = fromL;
+    let far = toL;
+    let best = extreme;
+    let bestRatio = extremeRatio;
+    for (let i = 0; i < 16; i++) {
+      const mid = (near + far) / 2;
+      const candidate = { ...hslToRgb(h, s, mid), a: alpha };
+      const ratio = effectiveContrast(candidate, bg);
       if (ratio >= minRatio) {
         best = candidate;
-        if (goLighter) hi = mid;
-        else lo = mid;
+        bestRatio = ratio;
+        far = mid;
       } else {
-        if (goLighter) lo = mid;
-        else hi = mid;
+        near = mid;
       }
     }
-    return { ...best, a: fg.a ?? 1 };
+    return { ok: true, color: best, ratio: bestRatio, delta: Math.abs(far - fromL) };
+  }
+
+  /**
+   * Returns a color with the same hue as `fg` whose rendered contrast against `bg` is >= minRatio,
+   * changing lightness as little as possible. Searches BOTH directions (lighter and darker) instead of
+   * guessing from background luminance, and never returns a color with lower contrast than the input:
+   * when the target is unreachable (e.g. 7:1 on a mid-luminance background) it returns the best
+   * achievable color, or the original if nothing beats it.
+   */
+  function ensureContrast(fg, bg, minRatio = 4.5) {
+    const alpha = fg.a ?? 1;
+    const original = { r: fg.r, g: fg.g, b: fg.b, a: alpha };
+    const originalRatio = effectiveContrast(original, bg);
+    if (originalRatio >= minRatio) return original;
+
+    const { h, s, l } = rgbToHsl(fg.r, fg.g, fg.b);
+    // Translucent text first tries to keep its alpha; if that cannot reach the target, go opaque.
+    const alphas = alpha < 1 ? [alpha, 1] : [1];
+    let fallback = null;
+    for (const a of alphas) {
+      const lighter = searchLightness(h, s, a, l, 1, bg, minRatio);
+      const darker = searchLightness(h, s, a, l, 0, bg, minRatio);
+      const hits = [lighter, darker].filter((c) => c.ok);
+      if (hits.length > 0) {
+        hits.sort((x, y) => x.delta - y.delta);
+        return hits[0].color;
+      }
+      for (const c of [lighter, darker]) {
+        if (!fallback || c.ratio > fallback.ratio) fallback = c;
+      }
+    }
+    return fallback && fallback.ratio > originalRatio ? fallback.color : original;
   }
 
   function transformColor(rgba, role, targetTheme) {
@@ -405,9 +453,11 @@
     return rgba;
   }
 
-  // Skips quoted strings, url(...), and var(...); only matches standalone named colors not joined by hyphens/underscores/digits
+  // Skips quoted strings, url(...), and var(...); only matches standalone named colors not joined by hyphens/underscores/digits.
+  // var(...) allows two levels of nested parentheses so fallbacks like var(--x, rgba(0,0,0,.5)) or
+  // var(--a, var(--b, #fff)) are captured whole (alternation branches start with disjoint chars: no backtracking blow-up).
   const VALUE_TOKEN_RE =
-    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\([^)]*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/g;
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/g;
 
   function transformVarFallback(varToken, role, targetTheme) {
     const inner = varToken.slice(4, -1);
@@ -650,6 +700,8 @@
     hslToRgb,
     relativeLuminance,
     contrastRatio,
+    compositeOver,
+    effectiveContrast,
     ensureContrast,
     transformColor,
     transformValueColors,

@@ -572,10 +572,12 @@
         checked++;
         const bg = getEffectiveBackground(el);
         if (!bg) continue;
-        const ratio = colorEngine.contrastRatio(fg, bg);
+        // Measure translucent text as rendered (composited over its background)
+        const ratio = colorEngine.effectiveContrast(fg, bg);
         if (ratio >= 4.5) continue;
 
         const fixed = colorEngine.ensureContrast(fg, bg, 4.5);
+        if (colorEngine.effectiveContrast(fixed, bg) <= ratio) continue; // never make it worse
         pendingWrites.push({ el, isInput, formatted: colorEngine.formatColor(fixed) });
       }
 
