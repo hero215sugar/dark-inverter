@@ -38,7 +38,7 @@
   // Media-aware Auto-Contrast: text whose ancestors are all transparent is hit-tested to find what is
   // painted beneath it (layout is clean during the read phase, so this costs no forced reflow)
   const MAX_HIT_TESTS = 150;
-  const MEDIA_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "PICTURE", "IFRAME", "EMBED", "OBJECT", "image"]);
+  const MEDIA_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "PICTURE", "IFRAME", "EMBED", "OBJECT", "IMAGE"]);
   const MEDIA_UNDER = Object.freeze({ media: true });
   // Player chrome (YouTube controls, inline hover previews) is drawn over video: never recolor it.
   // Engine-only list: Invert mode's VIDEO_PLAYER_SELECTOR must not gain nested matches (double inversion).
@@ -140,6 +140,7 @@
     let adoptedOverrides = new WeakMap(); // source CSSStyleSheet -> { sig, override: CSSStyleSheet | null }
     const ownSheets = new WeakSet(); // override sheets created by this engine
     const adoptedRoots = new Set(); // Document / ShadowRoot whose adoptedStyleSheets we modified
+    const trackedShadowRoots = new Set(); // ShadowRoots processed by the engine (even if initially empty)
     const ownStyleState = new WeakMap(); // Element -> style attribute right after our last inline write
     const savedSvgAttrs = new Map(); // SVG Element -> Map<attr, source attribute value we rewrote>
     let svgRuleRoots = new WeakSet(); // shadow roots that received the SVG attribute rules
@@ -267,11 +268,26 @@
       for (const entry of processedSources.values()) {
         if (entry && entry.styleEl) ownStyles.push(entry.styleEl);
       }
+      const ownAdopted = [];
+      const collectOwnAdopted = (root) => {
+        const list = readAdoptedList(root);
+        if (!list) return;
+        for (const sheet of list) {
+          if (ownSheets.has(sheet) && !sheet.disabled) ownAdopted.push(sheet);
+        }
+      };
+      collectOwnAdopted(d);
+      for (const root of adoptedRoots) {
+        if (root !== d) collectOwnAdopted(root);
+      }
       if (htmlEl) {
         if (prevPreload !== null) htmlEl.removeAttribute("data-dark-inverter-preload");
         if (prevDyn !== null) htmlEl.removeAttribute("data-dark-inverter-dynamic");
       }
       for (const s of ownStyles) s.disabled = true;
+      for (const s of ownAdopted) {
+        try { s.disabled = true; } catch {}
+      }
       try {
         const verdict = domProcessor.detectPageTheme({
           doc: d,
@@ -282,13 +298,16 @@
           hintSelectors,
         });
         lastDetection = verdict;
-        if (!verdict.decided) return targetTheme === "skip" ? preferTheme : targetTheme;
+        if (!verdict.decided) return preferTheme;
         if (d.body) themeDetectedWithBody = true;
         return resolveTarget(verdict.dark);
       } catch {
         return preferTheme;
       } finally {
         for (const s of ownStyles) s.disabled = false;
+        for (const s of ownAdopted) {
+          try { s.disabled = false; } catch {}
+        }
         if (htmlEl) {
           if (prevPreload !== null) htmlEl.setAttribute("data-dark-inverter-preload", prevPreload);
           if (prevDyn !== null) htmlEl.setAttribute("data-dark-inverter-dynamic", prevDyn);
@@ -434,7 +453,7 @@
       return styleEl.textContent || "";
     }
 
-    /** Drops rewritten copies whose source <style>/<link> was removed by the page (stale rules otherwise linger). */
+    /** Drops rewritten copies whose source <style>/<link> was removed and prunes disconnected nodes/roots. */
     function pruneDisconnectedSources() {
       for (const [src, entry] of Array.from(processedSources.entries())) {
         if (!src || src.nodeType !== 1 || src.isConnected !== false) continue;
@@ -444,16 +463,58 @@
         }
         processedSources.delete(src);
       }
+      for (const el of Array.from(savedInlineProps.keys())) {
+        if (el && el.isConnected === false) savedInlineProps.delete(el);
+      }
+      for (const el of Array.from(savedContrastColors.keys())) {
+        if (el && el.isConnected === false) savedContrastColors.delete(el);
+      }
+      for (const el of Array.from(savedSvgAttrs.keys())) {
+        if (el && el.isConnected === false) savedSvgAttrs.delete(el);
+      }
+      for (const root of Array.from(adoptedRoots)) {
+        if (root !== d && root && root.host && root.host.isConnected === false) {
+          adoptedRoots.delete(root);
+        }
+      }
+      for (const root of Array.from(trackedShadowRoots)) {
+        if (!root || (root.host && root.host.isConnected === false)) {
+          trackedShadowRoots.delete(root);
+        }
+      }
     }
 
     function adoptedSheetSig(sheet) {
       let count = -1;
+      let hash = 2166136261;
+      let totalLen = 0;
       try {
-        count = sheet.cssRules ? sheet.cssRules.length : -1;
+        const rules = sheet.cssRules;
+        if (rules) {
+          count = rules.length;
+          const limit = Math.min(count, 256);
+          for (let i = 0; i < limit; i++) {
+            const txt = rules[i] && typeof rules[i].cssText === "string" ? rules[i].cssText : "";
+            totalLen += txt.length;
+            for (let j = 0; j < txt.length; j += 4) {
+              hash ^= txt.charCodeAt(j);
+              hash = Math.imul(hash, 16777619);
+            }
+          }
+          if (count > limit) {
+            const last = rules[count - 1];
+            const txt = last && typeof last.cssText === "string" ? last.cssText : "";
+            totalLen += txt.length;
+            for (let j = 0; j < txt.length; j += 4) {
+              hash ^= txt.charCodeAt(j);
+              hash = Math.imul(hash, 16777619);
+            }
+          }
+        }
       } catch {
         count = -1;
       }
-      return count + ":" + targetTheme + ":" + sheetTextContrast;
+      return `${count}:${totalLen}:${hash >>> 0}:${targetTheme}:${sheetTextContrast}`;
     }
 
     function readAdoptedList(root) {
@@ -592,14 +653,16 @@
           entry.loaded = true;
           entry.inFlightHref = null;
           processedSources.set(link, entry);
-        } else if (access.state === "pending" && isSameOriginUrl(href)) {
-          // Same-origin stylesheet still downloading — wait for native load instead of double-fetching without cookies
+        } else if (access.state === "pending") {
+          // Stylesheet still downloading (same-origin or cross-origin) — wait for native load so
+          // cross-origin links can be proxied once loaded and same-origin links read directly from CSSOM.
           if (!prev.loadListenerAttached && typeof link.addEventListener === "function") {
             prev.loadListenerAttached = true;
             processedSources.set(link, prev);
             link.addEventListener(
               "load",
               () => {
+                prev.loadListenerAttached = false;
                 if (active) processStylesheetsInRoot(root, runId, isShadow);
               },
               { once: true }
@@ -666,8 +729,19 @@
         }
       }
       if (adoptedNeedsUpdate(d)) dirtyRoots.add(d);
-      for (const root of adoptedRoots) {
+      for (const root of Array.from(adoptedRoots)) {
+        if (root !== d && root && root.host && root.host.isConnected === false) {
+          adoptedRoots.delete(root);
+          continue;
+        }
         if (root !== d && adoptedNeedsUpdate(root)) dirtyRoots.add(root);
+      }
+      for (const root of Array.from(trackedShadowRoots)) {
+        if (!root || (root.host && root.host.isConnected === false)) {
+          trackedShadowRoots.delete(root);
+          continue;
+        }
+        if (root !== d && !dirtyRoots.has(root) && adoptedNeedsUpdate(root)) dirtyRoots.add(root);
       }
       for (const root of dirtyRoots) {
         if (myRunId !== runId || !active) return false;
@@ -708,11 +782,12 @@
     }
 
     function restoreProtectedElements() {
-      for (const el of Array.from(savedInlineProps.keys())) {
-        if (isProtectedElement(el)) restoreInlineStylesForElement(el);
-      }
+      // Restore contrast fixes BEFORE inline styles (contrast snapshots can hold rewritten inline values)
       for (const el of Array.from(savedContrastColors.keys())) {
         if (isProtectedElement(el)) restoreContrastForElement(el);
+      }
+      for (const el of Array.from(savedInlineProps.keys())) {
+        if (isProtectedElement(el)) restoreInlineStylesForElement(el);
       }
       for (const el of Array.from(savedSvgAttrs.keys())) {
         if (isProtectedElement(el)) restoreSvgForElement(el);
@@ -731,18 +806,26 @@
       for (const el of targets) {
         if (count >= MAX_INLINE_SCAN) break;
         if (isProtectedElement(el) || isInlineIgnored(el)) {
+          restoreContrastForElement(el);
           restoreInlineStylesForElement(el);
           continue;
         }
-        if (el.hasAttribute("data-dark-inverter-contrast")) continue;
+        const contrastOwned = savedContrastColors.get(el);
 
         let changed = false;
         let propMap = savedInlineProps.get(el);
 
         for (const [prop, role] of INLINE_COLOR_PROPS) {
+          if (contrastOwned && Object.prototype.hasOwnProperty.call(contrastOwned, prop)) continue;
           const val = el.style.getPropertyValue(prop);
-          if (!val) continue;
           const saved = propMap ? propMap.get(prop) : null;
+          if (!val) {
+            if (saved) {
+              propMap.delete(prop);
+              if (propMap.size === 0) savedInlineProps.delete(el);
+            }
+            continue;
+          }
           // Never transform our own output twice (refreshes re-visit the same subtree; a twice-mapped
           // color can flip back, e.g. a white tint becoming dark again)
           if (saved && saved.written === val) continue;
@@ -959,8 +1042,10 @@
       let cur = el;
       let base = canvas;
       let accumulatedAlpha = 0;
+      let foundNonRootSurface = false;
 
       while (cur && cur.nodeType === 1) {
+        const isRootEl = cur === d.body || cur === d.documentElement;
         let cs;
         try {
           cs = getCS(cur);
@@ -973,6 +1058,7 @@
             if (parsed.a >= 0.99) {
               base = { r: parsed.r, g: parsed.g, b: parsed.b, a: 1 };
               accumulatedAlpha = 1;
+              if (!isRootEl) foundNonRootSurface = true;
               break;
             }
             layers.push(parsed);
@@ -980,6 +1066,7 @@
             // Once a solid/high-opacity card or sidebar (>= 70% opacity) is hit, stop walking
             // so a distant hero background-image on <body> does not disable contrast fixes inside cards.
             if (accumulatedAlpha >= 0.7) {
+              if (!isRootEl) foundNonRootSurface = true;
               break;
             }
           }
@@ -988,14 +1075,16 @@
             return null;
           }
         }
-        cur = cur.parentElement;
+        cur =
+          cur.parentElement ||
+          (typeof cur.getRootNode === "function" ? cur.getRootNode().host || null : null);
       }
 
-      // Every ancestor was transparent: something that is NOT an ancestor may be painted under the
-      // text (thumbnail titles over images, captions over video, positioned cards). Hit-test once.
-      if (!cur && hitBudget && hitBudget.left > 0) {
-        hitBudget.left--;
-        const under = probeSurfaceUnder(el);
+      // No non-root ancestor painted an opaque surface (only transparent boxes down to body/html):
+      // something that is NOT an ancestor may be painted under the text (thumbnail titles over images,
+      // captions over video, positioned cards). Hit-test once.
+      if (!foundNonRootSurface && hitBudget && hitBudget.left > 0) {
+        const under = probeSurfaceUnder(el, hitBudget);
         if (under === MEDIA_UNDER) return null;
         if (under) base = under;
       }
@@ -1012,13 +1101,27 @@
      * a url() background (contrast against pixels is unknowable: leave the text alone), the color of
      * the first opaque non-ancestor surface, or null when nothing useful was found.
      */
-    function probeSurfaceUnder(el) {
-      if (typeof d.elementsFromPoint !== "function" || typeof el.getBoundingClientRect !== "function") return null;
+    function probeSurfaceUnder(el, hitBudget) {
+      if (typeof el.getBoundingClientRect !== "function") return null;
+      const rootNode = typeof el.getRootNode === "function" ? el.getRootNode() : d;
+      const probeRoot =
+        rootNode && typeof rootNode.elementsFromPoint === "function"
+          ? rootNode
+          : typeof d.elementsFromPoint === "function"
+            ? d
+            : null;
+      if (!probeRoot) return null;
       let stack;
       try {
         const r = el.getBoundingClientRect();
         if (!r || r.width <= 0 || r.height <= 0) return null;
-        stack = d.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        if (w && w.innerWidth > 0 && w.innerHeight > 0) {
+          if (cx < 0 || cy < 0 || cx > w.innerWidth || cy > w.innerHeight) return null;
+        }
+        if (hitBudget) hitBudget.left--;
+        stack = probeRoot.elementsFromPoint(cx, cy);
       } catch {
         return null;
       }
@@ -1028,8 +1131,9 @@
       for (let i = start + 1; i < stack.length; i++) {
         const below = stack[i];
         if (!below || below.nodeType !== 1) continue;
+        if (below === d.body || below === d.documentElement) continue;
         if (typeof below.contains === "function" && below.contains(el)) continue; // ancestor: already walked
-        if (MEDIA_TAGS.has(below.tagName)) return MEDIA_UNDER;
+        if (below.tagName && MEDIA_TAGS.has(below.tagName.toUpperCase())) return MEDIA_UNDER;
         let cs;
         try {
           cs = getCS(below);
@@ -1056,6 +1160,18 @@
      */
     function runAutoContrast(root) {
       if (!active || !isGuardOn() || !root || targetTheme === "skip") return;
+
+      // Clear previous contrast overrides inside root before re-measuring so class/state changes
+      // (e.g. deselecting a nudged colored button) evaluate against the page's updated styles.
+      if (savedContrastColors.size > 0) {
+        for (const el of Array.from(savedContrastColors.keys())) {
+          if (el && el.isConnected === false) {
+            savedContrastColors.delete(el);
+          } else if (el === root || (typeof root.contains === "function" && root.contains(el))) {
+            restoreContrastForElement(el);
+          }
+        }
+      }
 
       const candidates = [];
       if (root.nodeType === 1 && typeof root.matches === "function" && root.matches(CONTRAST_TARGET_SELECTOR)) {
@@ -1280,17 +1396,19 @@
         redetectTheme = true;
       }
       const prevLevel = contrastLevel;
-      if (setContrastLevel(level)) {
+      const sheetTargetChanged = setContrastLevel(level);
+      if (prevLevel !== contrastLevel) {
+        // Restore contrast fixes BEFORE inline styles so original inline colors are never overwritten
+        restoreContrastFixes();
+        roots = null;
+      }
+      if (sheetTargetChanged) {
         // Stylesheet text targets changed (AA <-> AAA): regenerate rewritten sheets and inline colors
         runId++;
         invalidateProcessedSources();
         restoreInlineStyles();
         restoreSvgAttributes();
         rescanStylesheets = true;
-        roots = null;
-      }
-      if (prevLevel !== contrastLevel) {
-        restoreContrastFixes();
         roots = null;
       }
 
@@ -1340,6 +1458,7 @@
 
     async function processShadowRoot(shadowRoot) {
       if (!active || !shadowRoot || targetTheme === "skip") return;
+      trackedShadowRoots.add(shadowRoot);
       const myRunId = runId;
       await processStylesheetsInRoot(shadowRoot, myRunId, true);
       if (myRunId !== runId || !active) return;
@@ -1371,6 +1490,7 @@
       }
       injectedShadowStyles.clear();
       svgRuleRoots = new WeakSet();
+      trackedShadowRoots.clear();
       removeAdoptedOverrides();
       restoreContrastFixes();
       restoreInlineStyles();

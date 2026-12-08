@@ -118,6 +118,19 @@
     return out;
   }
 
+  function utf8ToBase64(str) {
+    if (typeof TextEncoder === "function") {
+      const bytes = new TextEncoder().encode(str);
+      let bin = "";
+      const CHUNK = 0x8000;
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+      }
+      return btoa(bin);
+    }
+    return btoa(unescape(encodeURIComponent(str)));
+  }
+
   /** Parses a data:image/... URL into { ok, type, data(base64) } without any network or DOM use. */
   function readDataUrl(url) {
     const comma = url.indexOf(",");
@@ -128,7 +141,9 @@
     const payload = url.slice(comma + 1);
     if (payload.length > 700000) return { ok: false };
     try {
-      const data = meta.includes(";base64") ? payload : btoa(unescape(decodeURIComponent(payload)));
+      const data = meta.includes(";base64")
+        ? (payload.includes("%") ? decodeURIComponent(payload) : payload).replace(/\s+/g, "")
+        : utf8ToBase64(decodeURIComponent(payload));
       return { ok: true, type, data };
     } catch {
       return { ok: false };
@@ -153,15 +168,13 @@
     }
   }
 
+  const SINGLE_BG_URL_RE = /^url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)$/i;
+
   function singleBackgroundUrl(bg) {
     if (!bg || bg === "none") return null;
-    const v = bg.trim();
-    if (!v.startsWith("url(") || !v.endsWith(")") || v.indexOf("url(", 4) !== -1) return null;
-    let inner = v.slice(4, -1).trim();
-    if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
-      inner = inner.slice(1, -1);
-    }
-    return inner || null;
+    const match = bg.trim().match(SINGLE_BG_URL_RE);
+    if (!match) return null;
+    return match[1] || match[2] || match[3] || null;
   }
 
   /**
@@ -256,7 +269,44 @@
       }
     }
 
+    function surfaceMatchesTheme(el, targetTheme) {
+      if (typeof parseColor !== "function") return true;
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth++ < 32) {
+        let bgStr = "";
+        try {
+          bgStr = getCS(cur)?.backgroundColor || "";
+        } catch {
+          bgStr = "";
+        }
+        const c = parseColor(bgStr);
+        if (c && c.a >= 0.5) {
+          const lum = luminance(c.r, c.g, c.b);
+          return targetTheme === "light" ? lum > 0.45 : lum < 0.35;
+        }
+        cur =
+          cur.parentElement ||
+          (typeof cur.getRootNode === "function" ? cur.getRootNode().host || null : null);
+      }
+      // All ancestors transparent -> sits on the themed canvas, which matches targetTheme
+      return true;
+    }
+
+    function pruneDisconnected() {
+      for (const el of Array.from(marked)) {
+        if (el && el.isConnected === false) {
+          marked.delete(el);
+          markedUrl.delete(el);
+        }
+      }
+      for (const st of Array.from(injected)) {
+        if (st && st.isConnected === false) injected.delete(st);
+      }
+    }
+
     function collect(root) {
+      pruneDisconnected();
       const els = [];
       if (root.nodeType === 1 && typeof root.matches === "function") {
         try {
@@ -271,7 +321,10 @@
       if (els.length > MAX_CANDIDATES) return [];
       const out = [];
       for (const el of els) {
-        if (isProtected && isProtected(el)) continue;
+        if (isProtected && isProtected(el)) {
+          if (markedUrl.has(el)) unmark(el);
+          continue;
+        }
         let cs;
         let rect;
         try {
@@ -280,15 +333,31 @@
         } catch {
           continue;
         }
-        if (!cs || cs.display === "none" || !rect) continue;
+        if (!cs || cs.display === "none" || !rect) {
+          if (markedUrl.has(el)) unmark(el);
+          continue;
+        }
         const w = rect.width;
         const h = rect.height;
-        if (!(w > 0 && h > 0)) continue;
+        if (!(w > 0 && h > 0)) {
+          if (markedUrl.has(el)) unmark(el);
+          continue;
+        }
         const small = (w <= MAX_ICON_PX && h <= MAX_ICON_PX) ||
           (Math.min(w, h) <= THIN_SIDE_PX && Math.max(w, h) <= MAX_THIN_LONG_PX);
-        if (!small) continue;
+        if (!small) {
+          if (markedUrl.has(el)) unmark(el);
+          continue;
+        }
         // A filter inverts everything inside the box: background-image icons must be empty boxes
-        if (el.tagName !== "IMG" && ((el.childElementCount || 0) > 0 || (el.textContent || "").trim())) continue;
+        if (el.tagName !== "IMG" && ((el.childElementCount || 0) > 0 || (el.textContent || "").trim())) {
+          if (markedUrl.has(el)) unmark(el);
+          continue;
+        }
+        if (!surfaceMatchesTheme(el, theme)) {
+          if (markedUrl.has(el)) unmark(el);
+          continue;
+        }
         const raw = el.tagName === "IMG" ? el.currentSrc || el.getAttribute("src") : singleBackgroundUrl(cs.backgroundImage);
         const url = resolveUrl(raw);
         const prevUrl = markedUrl.get(el);
