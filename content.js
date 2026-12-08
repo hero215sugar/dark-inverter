@@ -64,32 +64,34 @@
         })
       : null;
 
-  // Override style
+  // Dynamic-mode element override style. Invert mode's override rules live in dark-mode.css
+  // (scoped to html[data-dark-inverter="on"]), so these rules are scoped to Dynamic mode only.
+  // A Dynamic override inverts the picked element (useful for canvas, logos, sprite icons);
+  // raster media inside it are counter-inverted back so photos and video keep their real colors.
+  const OVERRIDE_MEDIA = "img, video, canvas, iframe, embed, object, picture, svg image";
   let overrideStyleEl = null;
+
+  function buildOverrideCss() {
+    const scope = "html[data-dark-inverter-dynamic]";
+    return [
+      `${scope} [data-dark-inverter-override="invert"] { filter: invert(1) hue-rotate(180deg) !important; }`,
+      `${scope} [data-dark-inverter-override="invert"] :where(${OVERRIDE_MEDIA}) { filter: invert(1) hue-rotate(180deg) !important; }`,
+      // Media nested inside counter-inverted media must not be flipped a third time
+      `${scope} [data-dark-inverter-override="invert"] :where(${OVERRIDE_MEDIA}) :where(${OVERRIDE_MEDIA}) { filter: none !important; }`,
+    ].join("\n");
+  }
 
   function ensureOverrideStyle() {
     if (overrideStyleEl && overrideStyleEl.isConnected) return;
-    overrideStyleEl = document.createElement("style");
-    overrideStyleEl.setAttribute("data-dark-inverter-override-style", "1");
-    overrideStyleEl.textContent = `
-[data-dark-inverter-override="invert"] {
-  filter: invert(1) hue-rotate(180deg) !important;
-}
-[data-dark-inverter-override="invert"] img,
-[data-dark-inverter-override="invert"] svg,
-[data-dark-inverter-override="invert"] canvas {
-  filter: none !important;
-}
-[data-dark-inverter-override="none"] {
-  filter: none !important;
-}
-[data-dark-inverter-override="none"] img,
-[data-dark-inverter-override="none"] svg,
-[data-dark-inverter-override="none"] canvas {
-  filter: none !important;
-}
-`;
-    document.head.appendChild(overrideStyleEl);
+    // document.head can still be null at document_start — fall back to <html>
+    const container = document.head || document.documentElement;
+    if (!container) return;
+    if (!overrideStyleEl) {
+      overrideStyleEl = document.createElement("style");
+      overrideStyleEl.setAttribute("data-dark-inverter-override-style", "1");
+      overrideStyleEl.textContent = buildOverrideCss();
+    }
+    container.appendChild(overrideStyleEl);
   }
 
   function removeOverrideStyle() {
@@ -302,7 +304,7 @@
     if (currentMode === "off" || !Array.isArray(currentOverrides) || currentOverrides.length === 0) {
       return;
     }
-    ensureOverrideStyle();
+    if (currentMode === "dynamic") ensureOverrideStyle();
     for (const o of currentOverrides) {
       if (!o || !o.enabled || typeof o.selector !== "string") continue;
       try {
@@ -317,7 +319,10 @@
             tag === "G-EMOJI" ||
             el.hasAttribute("data-dark-inverter-bg") ||
             (typeof el.matches === "function" && el.matches(dom.VIDEO_PLAYER_SELECTOR));
-          el.setAttribute("data-dark-inverter-override", isAutoCounterInverted ? "invert" : "none");
+          // Invert mode: an element that is normally counter-inverted (media, bg-image, player) is
+          // released back into the page inversion ("none"); any other element is counter-inverted
+          // so it keeps its original colors ("invert"). See dark-mode.css override rules.
+          el.setAttribute("data-dark-inverter-override", isAutoCounterInverted ? "none" : "invert");
         });
       } catch {
         // Ignore invalid CSS selector

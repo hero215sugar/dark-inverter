@@ -112,7 +112,9 @@
     function isProtectedElement(el) {
       if (!el || el.nodeType !== 1) return true;
       if (typeof el.closest === "function") {
-        if (el.closest('[data-dark-inverter-override="none"]')) return true;
+        // User overrides: "invert" subtrees are filter-inverted, so recoloring/contrast fixes inside
+        // them would be flipped again; "none" (legacy) means "leave untouched".
+        if (el.closest("[data-dark-inverter-override]")) return true;
         if (domProcessor.VIDEO_PLAYER_SELECTOR && el.closest(domProcessor.VIDEO_PLAYER_SELECTOR)) {
           return true;
         }
