@@ -34,6 +34,15 @@
   const SVG_SKIP_VALUES = new Set(["none", "currentcolor", "inherit", "transparent", "context-fill", "context-stroke"]);
   const SVG_ICON_MAX_PX = 40; // smaller side at or below this: glyph/icon (text role); above: artwork (bg role)
   const MAX_SVG_SCAN = 3000;
+
+  // Media-aware Auto-Contrast: text whose ancestors are all transparent is hit-tested to find what is
+  // painted beneath it (layout is clean during the read phase, so this costs no forced reflow)
+  const MAX_HIT_TESTS = 150;
+  const MEDIA_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "PICTURE", "IFRAME", "EMBED", "OBJECT", "image"]);
+  const MEDIA_UNDER = Object.freeze({ media: true });
+  // Player chrome (YouTube controls, inline hover previews) is drawn over video: never recolor it.
+  // Engine-only list: Invert mode's VIDEO_PLAYER_SELECTOR must not gain nested matches (double inversion).
+  const PLAYER_UI_SELECTOR = '[class^="ytp-"], [class*=" ytp-"], ytd-video-preview, #inline-preview-player';
   const SVG_RULES_CSS = SVG_COLOR_ATTRS.map(
     (a) => `:where([data-dark-inverter-${a}]) { ${a}: var(--dark-inverter-${a}); }`
   ).join("\n");
@@ -217,6 +226,7 @@
         if (domProcessor.VIDEO_PLAYER_SELECTOR && el.closest(domProcessor.VIDEO_PLAYER_SELECTOR)) {
           return true;
         }
+        if (safeClosest(el, PLAYER_UI_SELECTOR)) return true;
         if (fixProtectSelector && safeClosest(el, fixProtectSelector)) return true;
       }
       return false;
@@ -940,7 +950,7 @@
       savedInlineProps.clear();
     }
 
-    function getEffectiveBackground(el) {
+    function getEffectiveBackground(el, hitBudget) {
       const canvas =
         targetTheme === "light"
           ? { r: 250, g: 250, b: 250, a: 1 }
@@ -981,11 +991,56 @@
         cur = cur.parentElement;
       }
 
+      // Every ancestor was transparent: something that is NOT an ancestor may be painted under the
+      // text (thumbnail titles over images, captions over video, positioned cards). Hit-test once.
+      if (!cur && hitBudget && hitBudget.left > 0) {
+        hitBudget.left--;
+        const under = probeSurfaceUnder(el);
+        if (under === MEDIA_UNDER) return null;
+        if (under) base = under;
+      }
+
       let result = base;
       for (let i = layers.length - 1; i >= 0; i--) {
         result = compositeOver(layers[i], result);
       }
       return result;
+    }
+
+    /**
+     * Looks at what is painted below el at its center. Returns MEDIA_UNDER for an image/video/canvas or
+     * a url() background (contrast against pixels is unknowable: leave the text alone), the color of
+     * the first opaque non-ancestor surface, or null when nothing useful was found.
+     */
+    function probeSurfaceUnder(el) {
+      if (typeof d.elementsFromPoint !== "function" || typeof el.getBoundingClientRect !== "function") return null;
+      let stack;
+      try {
+        const r = el.getBoundingClientRect();
+        if (!r || r.width <= 0 || r.height <= 0) return null;
+        stack = d.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      } catch {
+        return null;
+      }
+      if (!stack || stack.length === 0) return null;
+      const start = stack.indexOf(el);
+      if (start === -1) return null; // covered by something else or off-screen
+      for (let i = start + 1; i < stack.length; i++) {
+        const below = stack[i];
+        if (!below || below.nodeType !== 1) continue;
+        if (typeof below.contains === "function" && below.contains(el)) continue; // ancestor: already walked
+        if (MEDIA_TAGS.has(below.tagName)) return MEDIA_UNDER;
+        let cs;
+        try {
+          cs = getCS(below);
+        } catch {
+          continue;
+        }
+        if (cs.backgroundImage && cs.backgroundImage.indexOf("url(") !== -1) return MEDIA_UNDER;
+        const bg = colorEngine.parseColor(cs.backgroundColor);
+        if (bg && bg.a >= 0.99) return { r: bg.r, g: bg.g, b: bg.b, a: 1 };
+      }
+      return null;
     }
 
     function restoreContrastFixes() {
@@ -1033,6 +1088,7 @@
 
       const pendingWrites = [];
       let checked = 0;
+      const hitBudget = { left: MAX_HIT_TESTS };
 
       // Pure READ phase (zero DOM mutations)
       for (const el of candidates) {
@@ -1055,13 +1111,21 @@
         if (!fg || fg.a < 0.2) continue;
 
         checked++;
-        const bg = getEffectiveBackground(el);
+        let bg = getEffectiveBackground(el);
         if (!bg) continue;
         // WCAG 1.4.3 / 1.4.6: large text (>= 24px, or >= 18.66px bold) has a lower threshold
         const target = colorEngine.contrastTargetFor(contrastLevel, parseFloat(cs.fontSize), parseInt(cs.fontWeight, 10));
         // Measure translucent text as rendered (composited over its background)
-        const ratio = colorEngine.effectiveContrast(fg, bg);
+        let ratio = colorEngine.effectiveContrast(fg, bg);
         if (ratio >= target) continue;
+        // Failing text over a fully transparent ancestor chain: check what is really painted under it
+        // (image/video -> leave alone; a positioned card -> measure against it). Capped per pass.
+        if (hitBudget.left > 0) {
+          bg = getEffectiveBackground(el, hitBudget);
+          if (!bg) continue;
+          ratio = colorEngine.effectiveContrast(fg, bg);
+          if (ratio >= target) continue;
+        }
 
         const fixed = colorEngine.ensureContrast(fg, bg, target);
         const fixedRatio = colorEngine.effectiveContrast(fixed, bg);
