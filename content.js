@@ -26,9 +26,8 @@
   const EMBEDDED_MEDIA_TAGS = new Set(["VIDEO", "IFRAME", "EMBED", "OBJECT"]);
   const EMBEDDED_MEDIA_SELECTOR = "video, iframe, embed, object";
 
-  let currentMode = "off";
+  let currentMode = "off"; // "off" | "dynamic" | "invert"
   let currentOverrides = [];
-<<<<<<< HEAD
   let contrastLevel = "AAA"; // "off" | "AA" | "AAA"
   let siteMode = "dynamic"; // stored site mode: "dynamic" | "invert" | "light"
   let siteDetect = true; // skip pages that already have the wanted theme
@@ -42,9 +41,6 @@
   const THEME_ATTR_FILTER = [
     "class", "dark", "data-theme", "data-color-mode", "data-bs-theme", "data-mode", "data-color-scheme", "theme",
   ];
-=======
-  let siteContrastLevel = "aa";
->>>>>>> ce7813f (Your message here)
   let lastUrl = location.href;
   let syncSeq = 0;
 
@@ -697,11 +693,7 @@
   }
 
   function onDynamicFocusIn(e) {
-<<<<<<< HEAD
     if (currentMode !== "dynamic" || !dynamicEngine || contrastLevel === "off") return;
-=======
-    if (currentMode !== "dynamic" || !dynamicEngine || siteContrastLevel === "off") return;
->>>>>>> ce7813f (Your message here)
     const el = e.target;
     if (!el || el.nodeType !== 1) return;
     const tag = el.tagName;
@@ -848,12 +840,7 @@
       if (currentOverrides.length > 0) applyOverrides();
       dynamicEngine
         .refresh({
-<<<<<<< HEAD
           contrastLevel,
-=======
-          autoContrast: siteContrastLevel !== "off",
-          contrastLevel: siteContrastLevel,
->>>>>>> ce7813f (Your message here)
           rescanStylesheets,
           roots: roots.length > 0 ? roots : undefined,
         })
@@ -963,16 +950,12 @@
       return;
     }
     applyOverrides();
-<<<<<<< HEAD
     await dynamicEngine.enable({
       contrastLevel,
       theme: siteMode === "light" ? "light" : "dark",
       detect: siteDetect,
       hints: hintSelectors,
     });
-=======
-    await dynamicEngine.enable({ autoContrast: siteContrastLevel !== "off", contrastLevel: siteContrastLevel });
->>>>>>> ce7813f (Your message here)
     if (currentMode !== "dynamic") return;
     startDynamicObserver();
     syncIcons(null);
@@ -1021,7 +1004,6 @@
     }
   }
 
-<<<<<<< HEAD
   async function applyMode(nextMode, overrides, level, detect) {
     currentOverrides = Array.isArray(overrides) ? overrides : [];
     contrastLevel = matcher.resolveContrastLevel({ contrastLevel: level });
@@ -1029,11 +1011,6 @@
     const prevDetect = siteDetect;
     siteMode = nextMode === "invert" || nextMode === "light" ? nextMode : "dynamic";
     siteDetect = detect !== false;
-=======
-  async function applyMode(nextMode, overrides, contrastLevel) {
-    currentOverrides = Array.isArray(overrides) ? overrides : [];
-    siteContrastLevel = contrastLevel || "aa";
->>>>>>> ce7813f (Your message here)
 
     // "dynamic" and "light" both run the CSS engine (different target theme); "invert" uses filters
     const targetMode =
@@ -1066,7 +1043,6 @@
 
     if (currentMode === "dynamic" && dynamicEngine) {
       applyOverrides();
-<<<<<<< HEAD
       await dynamicEngine.refresh({
         contrastLevel,
         theme: siteMode === "light" ? "light" : "dark",
@@ -1081,11 +1057,6 @@
     } else if (currentMode === "invert") {
       if (prevDetect !== siteDetect || prevSiteMode !== siteMode) updateInvertSourceTheme();
       if (document.body && !invertSkipped) applyOverrides();
-=======
-      await dynamicEngine.refresh({ autoContrast: siteContrastLevel !== "off", contrastLevel: siteContrastLevel });
-    } else if (currentMode === "invert" && document.body) {
-      applyOverrides();
->>>>>>> ce7813f (Your message here)
     }
   }
 
@@ -1111,7 +1082,6 @@
   async function syncFromStorage() {
     const seq = ++syncSeq;
     try {
-<<<<<<< HEAD
       const stored = await chrome.storage.local.get([
         "darkSites",
         "overrides",
@@ -1136,18 +1106,6 @@
         matcher.resolveContrastLevel(stored, settings ? settings.contrast : null),
         settings ? settings.detect : true
       );
-=======
-      const {
-        darkSites = [],
-        overrides = {},
-      } = await chrome.storage.local.get(["darkSites", "overrides"]);
-      const href = location.href;
-      lastUrl = href;
-      const mode = matcher.resolveSiteMode(darkSites, href);
-      const siteContrast = matcher.resolveSiteContrast(darkSites, href);
-      const siteOverrides = collectMatchingOverrides(overrides, href, location.origin);
-      await applyMode(mode || "off", siteOverrides, siteContrast || "aa");
->>>>>>> ce7813f (Your message here)
     } catch {
       clearPreloadShield();
     }
@@ -1177,11 +1135,7 @@
           applyOverrides();
           startThemeObserver();
           dynamicEngine
-<<<<<<< HEAD
             .refresh({ contrastLevel, redetectTheme: true })
-=======
-            .refresh({ autoContrast: siteContrastLevel !== "off", contrastLevel: siteContrastLevel, redetectTheme: true })
->>>>>>> ce7813f (Your message here)
             .then(() => {
               clearPreloadShield();
               if (currentMode === "dynamic") {
@@ -1207,11 +1161,7 @@
       } else if (currentMode === "dynamic" && dynamicEngine) {
         applyOverrides();
         dynamicEngine
-<<<<<<< HEAD
           .refresh({ contrastLevel, redetectTheme: true })
-=======
-          .refresh({ autoContrast: siteContrastLevel !== "off", contrastLevel: siteContrastLevel, redetectTheme: true })
->>>>>>> ce7813f (Your message here)
           .then(() => {
             clearPreloadShield();
             if (currentMode === "dynamic") {

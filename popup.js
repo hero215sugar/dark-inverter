@@ -1,8 +1,4 @@
-<<<<<<< HEAD
 // popup.js — Extension action popup for toggling site dark mode, switching Dynamic/Invert/Light mode, "skip if already dark", contrast level (Off/AA/AAA), and element picker.
-=======
-// popup.js — Extension action popup for toggling site dark mode, switching Dynamic/Invert mode, per-site Auto-Contrast (Off/AA/AAA), and element picker.
->>>>>>> ce7813f (Your message here)
 (function () {
   "use strict";
 
@@ -10,7 +6,6 @@
   const toggleBtn = document.getElementById("toggle");
   const modeDynamicBtn = document.getElementById("modeDynamic");
   const modeInvertBtn = document.getElementById("modeInvert");
-<<<<<<< HEAD
   const modeLightBtn = document.getElementById("modeLight");
   const detectBtn = document.getElementById("detect");
   const detectLabel = document.getElementById("detectLabel");
@@ -23,17 +18,11 @@
     AA: document.getElementById("contrastAA"),
     AAA: document.getElementById("contrastAAA"),
   };
-=======
-  const contrastOffBtn = document.getElementById("contrastOff");
-  const contrastAABtn = document.getElementById("contrastAA");
-  const contrastAAABtn = document.getElementById("contrastAAA");
->>>>>>> ce7813f (Your message here)
   const pickBtn = document.getElementById("pick");
   const manageBtn = document.getElementById("manage");
   const ruleInfoEl = document.getElementById("ruleInfo");
 
   let selectedMode = "dynamic";
-<<<<<<< HEAD
   let refreshSeq = 0;
   let delayedRefreshTimer = null;
   let sliderSaveTimer = null;
@@ -46,9 +35,6 @@
       refreshState();
     }, delayMs);
   }
-=======
-  let contrastLevel = "aa";
->>>>>>> ce7813f (Your message here)
 
   function setSwitchVisual(btn, isOn) {
     btn.classList.toggle("on", isOn);
@@ -85,13 +71,6 @@
     contrastResetBtn.hidden = !(activeSiteMatched && isSiteOverride);
   }
 
-  function setContrastVisual(level) {
-    contrastLevel = level;
-    contrastOffBtn.setAttribute("aria-pressed", level === "off" ? "true" : "false");
-    contrastAABtn.setAttribute("aria-pressed", level === "aa" ? "true" : "false");
-    contrastAAABtn.setAttribute("aria-pressed", level === "aaa" ? "true" : "false");
-  }
-
   function setRuleHint(text) {
     if (text) {
       ruleInfoEl.textContent = text;
@@ -108,15 +87,11 @@
   }
 
   async function refreshState() {
-<<<<<<< HEAD
     const seq = ++refreshSeq;
     const stored = await chrome.storage.local.get(["darkSites", "contrastLevel", "autoContrast"]);
     if (seq !== refreshSeq) return;
     const darkSites = stored.darkSites || [];
     const globalContrast = matcher.resolveContrastLevel(stored);
-=======
-    const { darkSites = [] } = await chrome.storage.local.get(["darkSites"]);
->>>>>>> ce7813f (Your message here)
 
     const tab = await getActiveTab();
     if (seq !== refreshSeq) return;
@@ -129,7 +104,6 @@
       modeLightBtn.disabled = true;
       detectBtn.disabled = true;
       pickBtn.disabled = true;
-      setContrastVisual("aa");
       setSwitchVisual(toggleBtn, false);
       setRuleHint("Unavailable on this page");
       return;
@@ -154,9 +128,6 @@
     detectBtn.disabled = !active;
     setSwitchVisual(detectBtn, settings ? settings.detect : true);
 
-    const siteContrast = matcher.resolveSiteContrast(darkSites, tab.url);
-    setContrastVisual(siteContrast || "aa");
-
     const origin = new URL(tab.url).origin;
     const hints = [];
     if (active && best && best.pattern !== origin) {
@@ -178,6 +149,7 @@
         // Content script not attached yet
       }
     }
+    // Issue #9: On-demand override element match count (computed only when popup opens — zero page-load overhead)
     if (active && tab.id) {
       try {
         const stats = await chrome.tabs.sendMessage(tab.id, { type: "override-stats" });
@@ -221,7 +193,6 @@
   modeInvertBtn.addEventListener("click", () => onSelectMode("invert"));
   modeLightBtn.addEventListener("click", () => onSelectMode("light"));
 
-<<<<<<< HEAD
   detectBtn.addEventListener("click", async () => {
     const tab = await getActiveTab();
     if (!tab?.url || !matcher.isHttpUrl(tab.url)) return;
@@ -281,23 +252,6 @@
     await saveContrastChoice(null);
     await refreshState();
   });
-=======
-  async function onContrastSelect(level) {
-    const tab = await getActiveTab();
-    if (!tab?.url || !matcher.isHttpUrl(tab.url)) return;
-    setContrastVisual(level);
-    const { darkSites = [] } = await chrome.storage.local.get("darkSites");
-    const updated = matcher.setSiteContrastForUrl(darkSites, tab.url, level);
-    await chrome.storage.local.set({ darkSites: updated });
-    try {
-      await chrome.tabs.sendMessage(tab.id, { type: "sync" });
-    } catch { /* content script not attached */ }
-  }
-
-  contrastOffBtn.addEventListener("click", () => onContrastSelect("off"));
-  contrastAABtn.addEventListener("click", () => onContrastSelect("aa"));
-  contrastAAABtn.addEventListener("click", () => onContrastSelect("aaa"));
->>>>>>> ce7813f (Your message here)
 
   pickBtn.addEventListener("click", async () => {
     const tab = await getActiveTab();
