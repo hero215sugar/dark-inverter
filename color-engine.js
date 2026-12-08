@@ -112,6 +112,8 @@
   // historical 5.0 safety margin). The per-element guard refines this with real font metrics.
   const DEFAULT_TEXT_CONTRAST = 5.0;
   const RING_CONTRAST = 3.0;
+  // Max alpha for a black background treated as a subtle tint (swapped to white in dark mode) rather than a scrim
+  const TINT_MAX_ALPHA = 0.25;
 
   function normalizeContrastLevel(level) {
     return level === "AA" || level === "AAA" || level === "off" ? level : "AAA";
@@ -471,7 +473,10 @@
           const nextS = Math.min(s, 0.42);
           return { ...hslToRgb(h, nextS, nextL), a };
         }
-        if (l < 0.15 && s < 0.15 && a < 0.35) {
+        // Faint black tint ("darken what's underneath": hover/selected states) -> faint white tint.
+        // Heavier black overlays (alpha > 0.25, e.g. Material's 0.32 modal scrim) stay black: turning
+        // a scrim white would wash the whole page out behind dialogs.
+        if (l < 0.15 && s < 0.15 && a <= TINT_MAX_ALPHA) {
           return { r: 255, g: 255, b: 255, a };
         }
         return rgba;
@@ -535,6 +540,11 @@
       const t = l / 0.55;
       const nextL = 0.87 - t * 0.19;
       return { ...hslToRgb(h, Math.min(s, 0.4), nextL), a };
+    }
+    // Translucent white hairlines/dividers (e.g. rgba(255,255,255,0.1) on dark sites) are a
+    // "lighten what's underneath" operator: on a light page the equivalent is the same alpha of black.
+    if (l > 0.85 && s < 0.15 && a < 0.5) {
+      return { r: 0, g: 0, b: 0, a };
     }
     return rgba;
   }
