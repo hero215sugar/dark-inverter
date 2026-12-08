@@ -336,13 +336,6 @@
     return norm;
   }
 
-  function normalizeContrast(raw) {
-    if (raw === "off" || raw === "aa" || raw === "aaa") return raw;
-    if (raw === true) return "aa";
-    if (raw === false) return "off";
-    return "aa";
-  }
-
   function normalizeExcludes(rawExcludes) {
     const items = Array.isArray(rawExcludes) ? rawExcludes : [];
     const out = [];
@@ -365,11 +358,7 @@
   function normalizeSiteEntry(entry) {
     if (typeof entry === "string") {
       const normalized = normalizePatternString(entry);
-<<<<<<< HEAD
       return normalized ? { pattern: normalized, tags: [], mode: "dynamic", detect: true, contrast: null, excludes: [] } : null;
-=======
-      return normalized ? { pattern: normalized, tags: [], mode: "dynamic", contrast: "aa", excludes: [] } : null;
->>>>>>> ce7813f (Your message here)
     }
     if (entry && typeof entry === "object" && typeof entry.pattern === "string") {
       const normalized = normalizePatternString(entry.pattern);
@@ -378,12 +367,8 @@
         pattern: normalized,
         tags: normalizeTags(entry.tags),
         mode: normalizeMode(entry.mode),
-<<<<<<< HEAD
         detect: normalizeDetect(entry.detect),
         contrast: normalizeSiteContrast(entry.contrast),
-=======
-        contrast: normalizeContrast(entry.contrast),
->>>>>>> ce7813f (Your message here)
         excludes: normalizeExcludes(entry.excludes),
       };
     }
@@ -399,15 +384,9 @@
       const existing = byPattern.get(normalized.pattern);
       if (existing) {
         existing.tags = normalizeTags([...existing.tags, ...normalized.tags]);
-<<<<<<< HEAD
         if (normalized.mode !== "dynamic") existing.mode = normalized.mode;
         existing.detect = existing.detect && normalized.detect;
         if (normalized.contrast !== null) existing.contrast = normalized.contrast;
-=======
-        if (normalized.mode === "invert") existing.mode = "invert";
-        if (normalized.contrast === "aaa") existing.contrast = "aaa";
-        else if (normalized.contrast === "aa" && existing.contrast === "off") existing.contrast = "aa";
->>>>>>> ce7813f (Your message here)
         existing.excludes = normalizeExcludes([...existing.excludes, ...normalized.excludes]);
       } else {
         byPattern.set(normalized.pattern, normalized);
@@ -526,6 +505,10 @@
     return targetHash === prefix || targetHash.startsWith(prefix + "/");
   }
 
+  /**
+   * Returns true if the target URL matches any exclude pattern.
+   * Supports path (/...), query (?...), hash (#...), and host (domain) excludes.
+   */
   function isUrlExcluded(excludes, url) {
     if (!excludes || !excludes.length) return false;
     for (const ex of excludes) {
@@ -534,9 +517,11 @@
       } else if (ex.startsWith("#")) {
         if (matchHash(ex, url.hash)) return true;
       } else if (!ex.startsWith("/")) {
+        // Host/subdomain exclude
         const hostPat = ex.toLowerCase();
         if (matchHost(hostPat, url.hostname.toLowerCase())) return true;
       } else {
+        // Path exclude
         if (matchPath(ex, url.pathname)) return true;
       }
     }
@@ -631,18 +616,6 @@
     return normalized.map((s) => (matchedPatterns.has(s.pattern) ? { ...s, contrast: nextContrast } : s));
   }
 
-  function resolveSiteContrast(rawSites, targetUrlStr) {
-    const matched = findMatchingSites(rawSites, targetUrlStr);
-    if (!matched.length) return null;
-    let best = matched[0];
-    for (let i = 1; i < matched.length; i++) {
-      const curScore = matched[i].pattern.replace(/\*/g, "").length;
-      const bestScore = best.pattern.replace(/\*/g, "").length;
-      if (curScore > bestScore) best = matched[i];
-    }
-    return best.contrast;
-  }
-
   function toggleSiteForUrl(rawSites, targetUrlStr, defaultMode = "dynamic") {
     const normalized = normalizeSites(rawSites);
     if (!isHttpUrl(targetUrlStr)) return normalized;
@@ -652,11 +625,7 @@
       return normalized.filter((s) => !matchedPatterns.has(s.pattern));
     }
     const origin = new URL(targetUrlStr).origin;
-<<<<<<< HEAD
     return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode), detect: true, contrast: null, excludes: [] }];
-=======
-    return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode), contrast: "aa", excludes: [] }];
->>>>>>> ce7813f (Your message here)
   }
 
   function setSiteModeForUrl(rawSites, targetUrlStr, mode) {
@@ -671,25 +640,7 @@
       );
     }
     const origin = new URL(targetUrlStr).origin;
-<<<<<<< HEAD
     return [...normalized, { pattern: origin, tags: [], mode: nextMode, detect: true, contrast: null, excludes: [] }];
-=======
-    return [...normalized, { pattern: origin, tags: [], mode: nextMode, contrast: "aa", excludes: [] }];
-  }
-
-  function setSiteContrastForUrl(rawSites, targetUrlStr, contrast) {
-    const normalized = normalizeSites(rawSites);
-    if (!isHttpUrl(targetUrlStr)) return normalized;
-    const nextContrast = normalizeContrast(contrast);
-    const matched = findMatchingSites(normalized, targetUrlStr);
-    if (matched.length > 0) {
-      const matchedPatterns = new Set(matched.map((s) => s.pattern));
-      return normalized.map((s) =>
-        matchedPatterns.has(s.pattern) ? { ...s, contrast: nextContrast } : s
-      );
-    }
-    return normalized;
->>>>>>> ce7813f (Your message here)
   }
 
   function toChromeMatchHost(host) {
@@ -781,14 +732,10 @@
     normalizePatternString,
     normalizeTags,
     normalizeMode,
-<<<<<<< HEAD
     normalizeDetect,
     normalizeSiteContrast,
     resolveContrastLevel,
     contrastLevelToRatio,
-=======
-    normalizeContrast,
->>>>>>> ce7813f (Your message here)
     normalizeExcludes,
     normalizeSiteEntry,
     normalizeSites,
@@ -798,16 +745,10 @@
     isUrlMatched,
     resolveSiteEntry,
     resolveSiteMode,
-<<<<<<< HEAD
     resolveSiteSettings,
     toggleSiteForUrl,
     setSiteModeForUrl,
     setSiteDetectForUrl,
-=======
-    resolveSiteContrast,
-    toggleSiteForUrl,
-    setSiteModeForUrl,
->>>>>>> ce7813f (Your message here)
     setSiteContrastForUrl,
     buildRegistrationPlan,
     toggleSubdomainWildcard,

@@ -63,6 +63,19 @@
     .columns { flex-direction: column; }
   }
 
+  .pref-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--card);
+    padding: 12px;
+    border-radius: 6px;
+    margin-bottom: 16px;
+  }
+  .pref-title { font-weight: 500; font-size: 13.5px; }
+  .pref-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
   .add-form {
     background: var(--card);
     padding: 12px;
@@ -345,7 +358,6 @@
 <body>
   <h1>Dark Inverter Settings</h1>
 
-<<<<<<< HEAD
   <div class="pref-card">
     <div>
       <div class="pref-title" id="contrastPrefLabel">Contrast guard</div>
@@ -366,8 +378,6 @@
     <button type="button" id="smartIconsToggle" class="toggle on" role="switch" aria-checked="true" aria-labelledby="smartIconsLabel"></button>
   </div>
 
-=======
->>>>>>> ce7813f (Your message here)
   <div class="columns">
     <section>
       <h2>Saved Sites</h2>
@@ -394,13 +404,6 @@
               <option value="dynamic">Dynamic</option>
               <option value="invert">Invert</option>
               <option value="light">Light</option>
-            </select>
-          </div>
-          <div class="input-mode">
-            <select id="newContrast" aria-label="Contrast level">
-              <option value="off">Off</option>
-              <option value="aa" selected>AA</option>
-              <option value="aaa">AAA</option>
             </select>
           </div>
           <button type="submit" class="btn-primary">Add</button>

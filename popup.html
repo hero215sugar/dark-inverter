@@ -65,6 +65,11 @@
     transition: background 0.2s;
     flex-shrink: 0;
   }
+  .toggle.sm {
+    width: 34px;
+    height: 18px;
+    border-radius: 9px;
+  }
   .toggle.on { background: var(--track-on); }
   .toggle:disabled { opacity: 0.45; cursor: not-allowed; }
   .toggle::after {
@@ -78,7 +83,14 @@
     background: var(--knob);
     transition: transform 0.2s;
   }
+  .toggle.sm::after {
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+  }
   .toggle.on::after { transform: translateX(18px); }
+  .toggle.sm.on::after { transform: translateX(16px); }
 
   .mode-group {
     display: grid;
@@ -143,30 +155,6 @@
     text-align: center;
   }
 
-  .contrast-group {
-    display: grid;
-    grid-template-columns: 1fr 1fr 1fr;
-    gap: 2px;
-    padding: 2px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-  }
-  .contrast-btn {
-    border: none;
-    background: transparent;
-    color: var(--muted);
-    font-size: 11px;
-    font-weight: 500;
-    padding: 4px 4px;
-    border-radius: 4px;
-    cursor: pointer;
-  }
-  .contrast-btn[aria-pressed="true"] {
-    background: var(--track-on);
-    color: #fff;
-  }
-
   .rule-info {
     width: 100%;
     text-align: center;
@@ -224,7 +212,6 @@
   </div>
 
   <div class="row">
-<<<<<<< HEAD
     <span class="sub-label" id="detectLabel">Skip if already dark</span>
     <button
       id="detect"
@@ -234,14 +221,6 @@
       aria-checked="true"
       aria-labelledby="detectLabel"
     ></button>
-=======
-    <span class="sub-label" id="contrastLabel">Contrast</span>
-  </div>
-  <div class="contrast-group" role="group" aria-label="Auto-contrast level">
-    <button id="contrastOff" class="contrast-btn" type="button" aria-pressed="false">Off</button>
-    <button id="contrastAA" class="contrast-btn" type="button" aria-pressed="true">AA</button>
-    <button id="contrastAAA" class="contrast-btn" type="button" aria-pressed="false">AAA</button>
->>>>>>> ce7813f (Your message here)
   </div>
 
   <div class="row">
