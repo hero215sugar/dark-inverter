@@ -5,6 +5,9 @@ const matcher = globalThis.DarkInverterMatcher;
 
 const PRELOAD_SCRIPT_ID = "dark-inverter-preload";
 const CONDITIONAL_SCRIPT_ID = "dark-inverter-conditional";
+// MAIN-world notifier for CSSOM / adopted-stylesheet / shadow-root changes (see page-hook.js)
+const PAGE_HOOK_SCRIPT_ID = "dark-inverter-page-hook";
+const PAGE_HOOK_FILE = "page-hook.js";
 const BADGE_COLOR = "#4a90d9";
 const CONTENT_JS_FILES = [
   "site-matcher.js",
@@ -78,7 +81,7 @@ async function syncContentScriptsNow() {
     const { darkSites = [] } = await chrome.storage.local.get("darkSites");
     const { preloadMatches, conditionalMatches } = matcher.buildRegistrationPlan(darkSites);
 
-    await unregisterExistingIds([PRELOAD_SCRIPT_ID, CONDITIONAL_SCRIPT_ID]);
+    await unregisterExistingIds([PRELOAD_SCRIPT_ID, CONDITIONAL_SCRIPT_ID, PAGE_HOOK_SCRIPT_ID]);
 
     const toRegister = [];
     if (preloadMatches.length > 0) {
@@ -98,6 +101,18 @@ async function syncContentScriptsNow() {
         matches: conditionalMatches,
         css: ["dark-mode.css"],
         js: CONTENT_JS_FILES,
+        runAt: "document_start",
+        allFrames: false,
+        persistAcrossSessions: true,
+      });
+    }
+    const hookMatches = Array.from(new Set([...preloadMatches, ...conditionalMatches]));
+    if (hookMatches.length > 0) {
+      toRegister.push({
+        id: PAGE_HOOK_SCRIPT_ID,
+        matches: hookMatches,
+        js: [PAGE_HOOK_FILE],
+        world: "MAIN",
         runAt: "document_start",
         allFrames: false,
         persistAcrossSessions: true,
@@ -283,6 +298,9 @@ async function syncTab(tab, cachedSites) {
         target: { tabId: tab.id },
         files: CONTENT_JS_FILES,
       });
+      await chrome.scripting
+        .executeScript({ target: { tabId: tab.id }, files: [PAGE_HOOK_FILE], world: "MAIN" })
+        .catch(() => {});
     } catch {
       // Restricted page or tab closed
     }

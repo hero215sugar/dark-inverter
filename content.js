@@ -52,6 +52,30 @@
   let dynamicRefreshTimer = null;
   let dynamicStylesDirty = false;
   const dynamicPendingRoots = new Set();
+  const dynamicObservedRoots = new Set(); // document element + shadow roots watched by dynamicObserver
+  const DYNAMIC_OBSERVER_OPTIONS = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["class", "style", "hidden", "open"],
+  };
+  // Attribute/text churn (hover classes, clocks, carousels) is rate limited: after this many
+  // re-check batches inside the window, attribute changes are ignored until it ends, then one
+  // full re-check runs to catch up.
+  const ATTR_BURST_LIMIT = 50;
+  const ATTR_BURST_WINDOW_MS = 10000;
+  let attrBurstStart = 0;
+  let attrBurstCount = 0;
+  let attrPausedUntil = 0;
+  let attrResumeTimer = null;
+  // CSSOM changes (CSS-in-JS insertRule, adopted stylesheets) produce no DOM mutations. page-hook.js
+  // (MAIN world) signals them; a slow poll is the fallback when the hook is unavailable.
+  const PAGE_SHEETS_EVENT = "dark-inverter:sheets";
+  const PAGE_SHADOW_EVENT = "dark-inverter:shadow";
+  const SHEET_POLL_MS = 1500;
+  let sheetCheckTimer = null;
+  let sheetPollTimer = null;
   const dynamicEngine =
     colorEngine && dynamicApi
       ? dynamicApi.createDynamicEngine({
@@ -456,6 +480,22 @@
       clearTimeout(dynamicRefreshTimer);
       dynamicRefreshTimer = null;
     }
+    dynamicObservedRoots.clear();
+    if (attrResumeTimer) {
+      clearTimeout(attrResumeTimer);
+      attrResumeTimer = null;
+    }
+    attrBurstStart = 0;
+    attrBurstCount = 0;
+    attrPausedUntil = 0;
+    if (sheetCheckTimer) {
+      clearTimeout(sheetCheckTimer);
+      sheetCheckTimer = null;
+    }
+    if (sheetPollTimer) {
+      clearInterval(sheetPollTimer);
+      sheetPollTimer = null;
+    }
     if (themeObserver) {
       themeObserver.disconnect();
       themeObserver = null;
@@ -563,23 +603,104 @@
     stopAllObservers();
     if (typeof document.removeEventListener === "function") {
       document.removeEventListener("focusin", onDynamicFocusIn, true);
+      document.removeEventListener(PAGE_SHEETS_EVENT, onPageSheetsEvent, true);
+      document.removeEventListener(PAGE_SHADOW_EVENT, onPageShadowEvent, true);
     }
     clearOverrides();
     removeOverrideStyle();
     if (dynamicEngine) dynamicEngine.disable();
   }
 
-  function scanDynamicShadowRoots(root) {
-    if (currentMode !== "dynamic" || !dynamicEngine || !root) return;
+  function observeDynamicRoot(root) {
+    if (!dynamicObserver || !root || dynamicObservedRoots.has(root)) return;
+    dynamicObservedRoots.add(root);
+    try {
+      dynamicObserver.observe(root, DYNAMIC_OBSERVER_OPTIONS);
+    } catch {
+      // Ignore
+    }
+  }
+
+  /** Processes and observes every shadow root under root, including shadow roots nested inside them. */
+  function scanDynamicShadowRoots(root, depth = 0) {
+    if (currentMode !== "dynamic" || !dynamicEngine || !root || depth > 12) return;
+    const visit = (sr) => {
+      dynamicEngine.processShadowRoot(sr);
+      observeDynamicRoot(sr);
+      scanDynamicShadowRoots(sr, depth + 1);
+    };
     if (root.nodeType === Node.ELEMENT_NODE) {
       const ownSr = getShadowRoot(root);
-      if (ownSr) dynamicEngine.processShadowRoot(ownSr);
+      if (ownSr) visit(ownSr);
     }
     const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
     for (const el of all) {
       const sr = getShadowRoot(el);
-      if (sr) dynamicEngine.processShadowRoot(sr);
+      if (sr) visit(sr);
     }
+  }
+
+  function scheduleSheetCheck(delay) {
+    if (sheetCheckTimer || currentMode !== "dynamic" || !dynamicEngine) return;
+    sheetCheckTimer = setTimeout(() => {
+      sheetCheckTimer = null;
+      if (currentMode !== "dynamic" || !dynamicEngine) return;
+      dynamicEngine.checkSheetChanges().catch(() => {});
+    }, delay);
+  }
+
+  function onPageSheetsEvent() {
+    scheduleSheetCheck(40);
+  }
+
+  function onPageShadowEvent(e) {
+    if (currentMode !== "dynamic") return;
+    const host = e && e.target;
+    if (!host || host.nodeType !== Node.ELEMENT_NODE || !host.isConnected) return;
+    // The new shadow root is usually still empty; the refresh below scans it once filled
+    dynamicPendingRoots.add(host);
+    scheduleDynamicRefresh();
+  }
+
+  function startSheetPolling() {
+    if (sheetPollTimer) return;
+    sheetPollTimer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      scheduleSheetCheck(0);
+    }, SHEET_POLL_MS);
+  }
+
+  function isEngineNode(node) {
+    return (
+      node &&
+      node.nodeType === Node.ELEMENT_NODE &&
+      (node.hasAttribute("data-dark-inverter-dynamic") ||
+        node.hasAttribute("data-dark-inverter-dynamic-base") ||
+        node.hasAttribute("data-dark-inverter-shadow"))
+    );
+  }
+
+  /** Returns true when an attribute/text re-check may run now (rate limit for churny pages). */
+  function takeAttrBudget() {
+    const now = Date.now();
+    if (now < attrPausedUntil) return false;
+    if (now - attrBurstStart > ATTR_BURST_WINDOW_MS) {
+      attrBurstStart = now;
+      attrBurstCount = 0;
+    }
+    attrBurstCount++;
+    if (attrBurstCount <= ATTR_BURST_LIMIT) return true;
+    attrPausedUntil = attrBurstStart + ATTR_BURST_WINDOW_MS;
+    if (!attrResumeTimer) {
+      attrResumeTimer = setTimeout(() => {
+        attrResumeTimer = null;
+        if (currentMode === "dynamic" && document.body) {
+          dynamicPendingRoots.add(document.body);
+          scheduleDynamicRefresh();
+        }
+      }, Math.max(0, attrPausedUntil - now));
+    }
+    return false;
   }
 
   function scheduleDynamicRefresh() {
@@ -614,34 +735,80 @@
     }, 120);
   }
 
-  function startDynamicObserver() {
-    if (dynamicObserver || !document.documentElement) return;
-    dynamicObserver = new MutationObserver((mutations) => {
-      if (currentMode !== "dynamic") return;
-      let dirty = false;
-      for (const m of mutations) {
-        if (m.type === "childList") {
-          for (const added of m.addedNodes) {
-            if (added.nodeType !== Node.ELEMENT_NODE) continue;
-            if (
-              added.hasAttribute("data-dark-inverter-dynamic") ||
-              added.hasAttribute("data-dark-inverter-dynamic-base")
-            ) {
-              continue;
-            }
-            if (added.tagName === "STYLE" || added.tagName === "LINK") {
-              dynamicStylesDirty = true;
-              dirty = true;
-            } else {
-              dynamicPendingRoots.add(added);
-              dirty = true;
-            }
+  function handleDynamicMutations(mutations) {
+    if (currentMode !== "dynamic" || !dynamicEngine) return;
+    const htmlEl = document.documentElement;
+    const bodyEl = document.body;
+    let dirty = false;
+    let changedEls = null;
+    const noteChanged = (el) => {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE || el === htmlEl || el === bodyEl) return;
+      if (!changedEls) changedEls = new Set();
+      changedEls.add(el);
+    };
+    for (const m of mutations) {
+      const target = m.target;
+      if (m.type === "childList") {
+        if (target && target.nodeType === Node.ELEMENT_NODE && target.tagName === "STYLE") {
+          // <style> text replaced/appended (CSS-in-JS, HMR)
+          if (!isEngineNode(target)) {
+            dynamicStylesDirty = true;
+            dirty = true;
+          }
+          continue;
+        }
+        for (const added of m.addedNodes) {
+          if (added.nodeType === Node.TEXT_NODE) {
+            noteChanged(target);
+            continue;
+          }
+          if (added.nodeType !== Node.ELEMENT_NODE || isEngineNode(added)) continue;
+          if (added.tagName === "STYLE" || added.tagName === "LINK") {
+            dynamicStylesDirty = true;
+          } else {
+            dynamicPendingRoots.add(added);
+          }
+          dirty = true;
+        }
+        for (const removed of m.removedNodes) {
+          if (
+            removed.nodeType === Node.ELEMENT_NODE &&
+            (removed.tagName === "STYLE" || removed.tagName === "LINK") &&
+            !isEngineNode(removed)
+          ) {
+            dynamicStylesDirty = true; // drop the rewritten copy of a removed sheet
+            dirty = true;
           }
         }
+      } else if (m.type === "characterData") {
+        const parent = target && target.parentNode;
+        if (!parent || parent.nodeType !== Node.ELEMENT_NODE) continue;
+        if (parent.tagName === "STYLE") {
+          if (!isEngineNode(parent)) {
+            dynamicStylesDirty = true;
+            dirty = true;
+          }
+        } else {
+          noteChanged(parent);
+        }
+      } else if (m.type === "attributes") {
+        if (!target || target.nodeType !== Node.ELEMENT_NODE) continue;
+        // Our own inline writes would otherwise re-trigger a pass forever
+        if (m.attributeName === "style" && dynamicEngine.isOwnStyleState(target)) continue;
+        noteChanged(target);
       }
-      if (dirty) scheduleDynamicRefresh();
-    });
-    dynamicObserver.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    if (changedEls && takeAttrBudget()) {
+      for (const el of changedEls) dynamicPendingRoots.add(el);
+      dirty = true;
+    }
+    if (dirty) scheduleDynamicRefresh();
+  }
+
+  function startDynamicObserver() {
+    if (dynamicObserver || !document.documentElement) return;
+    dynamicObserver = new MutationObserver(handleDynamicMutations);
+    observeDynamicRoot(document.documentElement);
   }
 
   async function enableDynamicMode() {
@@ -657,14 +824,17 @@
       hints: hintSelectors,
     });
     if (currentMode !== "dynamic") return;
+    startDynamicObserver();
     if (document.body) {
       scanDynamicShadowRoots(document.body);
       clearPreloadShield();
     }
     if (typeof document.addEventListener === "function") {
       document.addEventListener("focusin", onDynamicFocusIn, true);
+      document.addEventListener(PAGE_SHEETS_EVENT, onPageSheetsEvent, true);
+      document.addEventListener(PAGE_SHADOW_EVENT, onPageShadowEvent, true);
     }
-    startDynamicObserver();
+    startSheetPolling();
     startThemeObserver();
   }
 

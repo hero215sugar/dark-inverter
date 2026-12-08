@@ -108,6 +108,13 @@
     const injectedShadowStyles = new Set(); // <style> inside shadow roots
     const savedInlineProps = new Map(); // Element -> Map<prop, { hadVal, value, priority }>
     const savedContrastColors = new Map(); // Element -> { hadColor, value, priority }
+    // Constructable / adopted stylesheets (document.adoptedStyleSheets and shadow roots): each source sheet
+    // gets ONE rewritten override sheet, spliced in right after it so it wins the cascade by position and
+    // is shared by every root that adopts the same source (Reddit/Lit components share sheets widely).
+    let adoptedOverrides = new WeakMap(); // source CSSStyleSheet -> { sig, override: CSSStyleSheet | null }
+    const ownSheets = new WeakSet(); // override sheets created by this engine
+    const adoptedRoots = new Set(); // Document / ShadowRoot whose adoptedStyleSheets we modified
+    const ownStyleState = new WeakMap(); // Element -> style attribute right after our last inline write
 
     function isGuardOn() {
       return contrastLevel !== "off";
@@ -335,8 +342,139 @@
       }
     }
 
+    /**
+     * Cheap change signature for a <style> element. Including the CSSOM rule count catches CSS-in-JS
+     * libraries (StyleX, Emotion, styled-components) that grow an empty <style> through insertRule().
+     */
+    function styleSignature(styleEl) {
+      let count = -1;
+      try {
+        count = styleEl.sheet && styleEl.sheet.cssRules ? styleEl.sheet.cssRules.length : -1;
+      } catch {
+        count = -1;
+      }
+      return (styleEl.textContent || "").length + ":" + count;
+    }
+
+    function readStyleElementCss(styleEl) {
+      // Prefer the live CSSOM (includes rules inserted via insertRule and same-origin @import content)
+      try {
+        if (styleEl.sheet && styleEl.sheet.cssRules) return serializeRulesWithImports(styleEl.sheet.cssRules);
+      } catch {
+        // Fall back to textContent
+      }
+      return styleEl.textContent || "";
+    }
+
+    /** Drops rewritten copies whose source <style>/<link> was removed by the page (stale rules otherwise linger). */
+    function pruneDisconnectedSources() {
+      for (const [src, entry] of Array.from(processedSources.entries())) {
+        if (!src || src.nodeType !== 1 || src.isConnected !== false) continue;
+        if (entry && entry.styleEl) {
+          entry.styleEl.remove();
+          injectedShadowStyles.delete(entry.styleEl);
+        }
+        processedSources.delete(src);
+      }
+    }
+
+    function adoptedSheetSig(sheet) {
+      let count = -1;
+      try {
+        count = sheet.cssRules ? sheet.cssRules.length : -1;
+      } catch {
+        count = -1;
+      }
+      return count + ":" + targetTheme + ":" + sheetTextContrast;
+    }
+
+    function readAdoptedList(root) {
+      try {
+        const list = root && root.adoptedStyleSheets;
+        return list && typeof list.length === "number" ? Array.from(list) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function adoptedNeedsUpdate(root) {
+      const list = readAdoptedList(root);
+      if (!list) return false;
+      for (let i = 0; i < list.length; i++) {
+        const src = list[i];
+        if (ownSheets.has(src)) continue;
+        const rec = adoptedOverrides.get(src);
+        if (!rec || rec.sig !== adoptedSheetSig(src)) return true;
+        if (rec.override && list[i + 1] !== rec.override) return true;
+      }
+      return false;
+    }
+
+    function processAdoptedSheets(root) {
+      if (targetTheme === "skip" || typeof CSSStyleSheet !== "function") return;
+      const list = readAdoptedList(root);
+      if (!list || list.length === 0) return;
+      const next = [];
+      for (const src of list) {
+        if (ownSheets.has(src)) continue; // re-inserted below, right after its source
+        next.push(src);
+        let rec = adoptedOverrides.get(src);
+        const sig = adoptedSheetSig(src);
+        if (!rec || rec.sig !== sig) {
+          let css = "";
+          try {
+            css = src.cssRules
+              ? colorEngine.transformCssText(serializeRulesWithImports(src.cssRules), targetTheme, cssOpts())
+              : "";
+          } catch {
+            css = "";
+          }
+          let override = rec ? rec.override : null;
+          try {
+            if (css) {
+              if (!override) {
+                override = new CSSStyleSheet();
+                ownSheets.add(override);
+              }
+              override.replaceSync(css);
+            } else if (override) {
+              override.replaceSync("");
+            }
+          } catch {
+            override = null;
+          }
+          rec = { sig, override };
+          adoptedOverrides.set(src, rec);
+        }
+        if (rec.override) next.push(rec.override);
+      }
+      const same = next.length === list.length && next.every((sheet, i) => sheet === list[i]);
+      if (same) return;
+      try {
+        root.adoptedStyleSheets = next;
+        adoptedRoots.add(root);
+      } catch {
+        // Root rejected the list (e.g. sheet from another document) — leave the page untouched
+      }
+    }
+
+    function removeAdoptedOverrides() {
+      for (const root of adoptedRoots) {
+        const list = readAdoptedList(root);
+        if (!list) continue;
+        try {
+          root.adoptedStyleSheets = list.filter((sheet) => !ownSheets.has(sheet));
+        } catch {
+          // Ignore
+        }
+      }
+      adoptedRoots.clear();
+      adoptedOverrides = new WeakMap();
+    }
+
     async function processStylesheetsInRoot(root, myRunId, isShadow) {
       if (targetTheme === "skip") return;
+      if (!isShadow) pruneDisconnectedSources();
       const fallbackContainer = isShadow ? root : getHostContainer();
       if (!fallbackContainer) return;
 
@@ -345,20 +483,25 @@
       for (const s of styleEls) {
         if (myRunId !== runId || !active) return;
         if (isOwnStyle(s)) continue;
-        let raw = s.textContent || "";
-        if (/@import\b/i.test(raw) && s.sheet) {
-          try {
-            if (s.sheet.cssRules) raw = serializeRulesWithImports(s.sheet.cssRules);
-          } catch {
-            // Fall back to textContent
-          }
-        }
+        const sig = styleSignature(s);
+        const text = s.textContent || "";
         const prev = processedSources.get(s);
-        if (prev && prev.raw === raw) continue;
+        // Unchanged text (exact) and unchanged CSSOM rule count: nothing to do
+        if (prev && prev.raw !== undefined && prev.sig === sig && prev.text === text) continue;
+        const raw = readStyleElementCss(s);
+        if (prev && prev.raw === raw) {
+          prev.sig = sig;
+          prev.text = text;
+          continue;
+        }
         const transformed = colorEngine.transformCssText(raw, targetTheme, cssOpts());
         upsertTransformedStyle(s, transformed, fallbackContainer, isShadow);
         const entry = processedSources.get(s);
-        if (entry) entry.raw = raw;
+        if (entry) {
+          entry.raw = raw;
+          entry.sig = sig;
+          entry.text = text;
+        }
       }
 
       // 2. <link rel="stylesheet"> elements
@@ -429,23 +572,42 @@
         await Promise.allSettled(pendingFetches);
       }
 
-      // 3. Adopted stylesheets (Shadow DOM / Constructable Stylesheets) — cached by serialized CSS text
-      if (isShadow && Array.isArray(root.adoptedStyleSheets) && root.adoptedStyleSheets.length > 0) {
-        try {
-          const adoptedCss = root.adoptedStyleSheets
-            .map((sheet) => Array.from(sheet.cssRules || []).map((r) => r.cssText).join("\n"))
-            .join("\n");
-          const prev = processedSources.get(root);
-          if (adoptedCss && (!prev || prev.raw !== adoptedCss)) {
-            const transformed = colorEngine.transformCssText(adoptedCss, targetTheme, cssOpts());
-            upsertTransformedStyle(root, transformed, fallbackContainer, true);
-            const entry = processedSources.get(root);
-            if (entry) entry.raw = adoptedCss;
-          }
-        } catch {
-          // Cross-origin adopted sheet — skip safely
+      // 3. Adopted stylesheets (document.adoptedStyleSheets and shadow roots)
+      if (myRunId !== runId || !active) return;
+      processAdoptedSheets(root);
+    }
+
+    /**
+     * Re-processes only what changed since the last pass: <style> elements whose CSSOM grew/shrank
+     * (CSS-in-JS insertRule), sources removed from the page, and adopted sheet lists that were
+     * replaced or whose rules changed. Called on page-world hook events and by a light poll.
+     * Resolves to true when anything was re-processed.
+     */
+    async function checkSheetChanges() {
+      if (!active || targetTheme === "skip") return false;
+      const myRunId = runId;
+      const dirtyRoots = new Set();
+      for (const [src, entry] of Array.from(processedSources.entries())) {
+        if (!src || src.nodeType !== 1) continue;
+        if (src.isConnected === false) {
+          dirtyRoots.add(d);
+          continue;
+        }
+        if (src.tagName === "STYLE" && entry && entry.sig !== undefined && styleSignature(src) !== entry.sig) {
+          dirtyRoots.add(typeof src.getRootNode === "function" ? src.getRootNode() : d);
         }
       }
+      if (adoptedNeedsUpdate(d)) dirtyRoots.add(d);
+      for (const root of adoptedRoots) {
+        if (root !== d && adoptedNeedsUpdate(root)) dirtyRoots.add(root);
+      }
+      for (const root of dirtyRoots) {
+        if (myRunId !== runId || !active) return false;
+        const isShadow = root !== d && Boolean(root && root.host);
+        if (root !== d && !isShadow) continue;
+        await processStylesheetsInRoot(root, myRunId, isShadow);
+      }
+      return dirtyRoots.size > 0;
     }
 
     function restoreInlineStylesForElement(el) {
@@ -459,6 +621,7 @@
         }
       }
       savedInlineProps.delete(el);
+      markOwnStyle(el);
     }
 
     function restoreContrastForElement(el) {
@@ -473,6 +636,7 @@
       }
       el.removeAttribute("data-dark-inverter-contrast");
       savedContrastColors.delete(el);
+      markOwnStyle(el);
     }
 
     function restoreProtectedElements() {
@@ -507,6 +671,10 @@
         for (const [prop, role] of INLINE_COLOR_PROPS) {
           const val = el.style.getPropertyValue(prop);
           if (!val) continue;
+          const saved = propMap ? propMap.get(prop) : null;
+          // Never transform our own output twice (refreshes re-visit the same subtree; a twice-mapped
+          // color can flip back, e.g. a white tint becoming dark again)
+          if (saved && saved.written === val) continue;
           const next = colorEngine.transformValueColors(val, role, targetTheme, cssOpts());
           if (next !== val) {
             const priority =
@@ -517,14 +685,48 @@
               propMap = new Map();
               savedInlineProps.set(el, propMap);
             }
-            if (!propMap.has(prop)) {
-              propMap.set(prop, { hadVal: true, value: val, priority });
-            }
             el.style.setProperty(prop, next, priority);
+            // Store the browser-serialized form so the equality check above is exact
+            const written = el.style.getPropertyValue(prop);
+            if (!saved) {
+              propMap.set(prop, { hadVal: true, value: val, priority, written });
+            } else {
+              // The page changed this inline color since our last pass: it is the new original
+              saved.value = val;
+              saved.priority = priority;
+              saved.written = written;
+            }
             changed = true;
+          } else if (saved) {
+            // The page replaced our value with one that needs no rewrite: it owns the property again
+            propMap.delete(prop);
+            if (propMap.size === 0) savedInlineProps.delete(el);
           }
         }
-        if (changed) count++;
+        if (changed) {
+          count++;
+          markOwnStyle(el);
+        }
+      }
+    }
+
+    /**
+     * Remembers the style attribute right after our own write so the mutation observer can tell
+     * our writes apart from the page's (otherwise every write would re-trigger a pass).
+     */
+    function markOwnStyle(el) {
+      try {
+        ownStyleState.set(el, el.getAttribute("style"));
+      } catch {
+        // Ignore
+      }
+    }
+
+    function isOwnStyleState(el) {
+      try {
+        return ownStyleState.has(el) && ownStyleState.get(el) === el.getAttribute("style");
+      } catch {
+        return false;
       }
     }
 
@@ -604,6 +806,25 @@
       if (typeof root.querySelectorAll === "function") {
         for (const el of root.querySelectorAll(CONTRAST_TARGET_SELECTOR)) {
           candidates.push(el);
+        }
+      }
+      // Custom elements holding text directly (YouTube <yt-formatted-string>, Reddit <faceplate-*>)
+      // cannot be matched by a CSS selector: find them through their text nodes.
+      if (typeof d.createTreeWalker === "function" && (root.nodeType === 1 || root.nodeType === 11)) {
+        const seen = new Set();
+        try {
+          const walker = d.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
+          let visited = 0;
+          let node;
+          while ((node = walker.nextNode()) && visited++ < MAX_CONTRAST_SCAN * 4) {
+            const parent = node.parentElement;
+            if (!parent || seen.has(parent) || parent.tagName.indexOf("-") === -1) continue;
+            if (!node.data || !node.data.trim()) continue;
+            seen.add(parent);
+            candidates.push(parent);
+          }
+        } catch {
+          // Ignore
         }
       }
 
@@ -693,6 +914,7 @@
         }
         if (formattedBg) el.style.setProperty("background-color", formattedBg, "important");
         el.setAttribute("data-dark-inverter-contrast", "1");
+        markOwnStyle(el);
       }
     }
 
@@ -733,6 +955,7 @@
       }
       ensureBaseStyle();
       removeTransformedStyles();
+      removeAdoptedOverrides();
       invalidateProcessedSources();
       restoreContrastFixes();
       restoreInlineStyles();
@@ -874,6 +1097,7 @@
         s.remove();
       }
       injectedShadowStyles.clear();
+      removeAdoptedOverrides();
       restoreContrastFixes();
       restoreInlineStyles();
     }
@@ -882,6 +1106,8 @@
       enable,
       refresh,
       redetect,
+      checkSheetChanges,
+      isOwnStyleState,
       processShadowRoot,
       runAutoContrast,
       restoreContrastFixes,
