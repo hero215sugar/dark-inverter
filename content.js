@@ -10,6 +10,8 @@
   const dom = globalThis.DarkInverterDom;
   const colorEngine = globalThis.DarkInverterColor;
   const dynamicApi = globalThis.DarkInverterDynamic;
+  const siteFixesApi = globalThis.DarkInverterSiteFixes;
+  const iconsApi = globalThis.DarkInverterIcons;
   if (!matcher || !dom) return;
 
   const NON_VISUAL_TAGS = new Set([
@@ -26,8 +28,21 @@
 
   let currentMode = "off"; // "off" | "dynamic" | "invert"
   let currentOverrides = [];
-  let autoContrastEnabled = true;
+  let contrastLevel = "AAA"; // "off" | "AA" | "AAA"
+  let siteMode = "dynamic"; // stored site mode: "dynamic" | "invert" | "light"
+  let siteDetect = true; // skip pages that already have the wanted theme
+  let hintSelectors = []; // bundled per-site "page is dark" hints
+  let currentSiteFixes = null; // merged site-fixes.js entries for this URL
+  let smartIcons = true; // "Smart icon inversion" option
+  let siteFixStyleEl = null;
+  let invertSkipped = false;
+  let themeObserver = null;
+  let themeRecheckTimer = null;
+  const THEME_ATTR_FILTER = [
+    "class", "dark", "data-theme", "data-color-mode", "data-bs-theme", "data-mode", "data-color-scheme", "theme",
+  ];
   let lastUrl = location.href;
+  let syncSeq = 0;
 
   // Invert-mode state
   let observer = null;
@@ -43,10 +58,36 @@
   let dynamicRefreshTimer = null;
   let dynamicStylesDirty = false;
   const dynamicPendingRoots = new Set();
+  const dynamicDirtyShadowRoots = new Set();
+  const dynamicObservedRoots = new Set(); // document element + shadow roots watched by dynamicObserver
+  const DYNAMIC_OBSERVER_OPTIONS = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["class", "style", "hidden", "open", "src", "fill", "stroke", "stop-color", "flood-color"],
+  };
+  // Attribute/text churn (hover classes, clocks, carousels) is rate limited: after this many
+  // re-check batches inside the window, attribute changes are ignored until it ends, then one
+  // full re-check runs to catch up.
+  const ATTR_BURST_LIMIT = 50;
+  const ATTR_BURST_WINDOW_MS = 10000;
+  let attrBurstStart = 0;
+  let attrBurstCount = 0;
+  let attrPausedUntil = 0;
+  let attrResumeTimer = null;
+  // CSSOM changes (CSS-in-JS insertRule, adopted stylesheets) produce no DOM mutations. page-hook.js
+  // (MAIN world) signals them; a slow poll is the fallback when the hook is unavailable.
+  const PAGE_SHEETS_EVENT = "dark-inverter:sheets";
+  const PAGE_SHADOW_EVENT = "dark-inverter:shadow";
+  const SHEET_POLL_MS = 1500;
+  let sheetCheckTimer = null;
+  let sheetPollTimer = null;
   const dynamicEngine =
     colorEngine && dynamicApi
       ? dynamicApi.createDynamicEngine({
           doc: document,
+          win: window,
           colorEngine,
           domProcessor: dom,
           getComputedStyleFn: (el) => getComputedStyle(el),
@@ -64,32 +105,95 @@
         })
       : null;
 
-  // Override style
+  const iconClassifier =
+    iconsApi && dynamicEngine && colorEngine
+      ? iconsApi.createIconClassifier({
+          doc: document,
+          getCS: (el) => getComputedStyle(el),
+          parseColor: colorEngine.parseColor,
+          isProtected: (el) => dynamicEngine.isProtectedElement(el),
+          fetchImage: (url) =>
+            new Promise((resolve) => {
+              try {
+                chrome.runtime.sendMessage({ type: "fetch-image", url }, (res) => {
+                  if (chrome.runtime.lastError) resolve({ ok: false });
+                  else resolve(res || { ok: false });
+                });
+              } catch {
+                resolve({ ok: false });
+              }
+            }),
+        })
+      : null;
+
+  /** Keeps the icon classifier in step with the mode/theme/option, then queues root (if any). */
+  function syncIcons(root) {
+    if (!iconClassifier) return;
+    iconClassifier.setState({
+      enabled: currentMode === "dynamic" && smartIcons,
+      theme: dynamicEngine ? dynamicEngine.getTargetTheme() : "skip",
+    });
+    if (root) iconClassifier.scan(root);
+  }
+
+  function rescanDynamicDocument() {
+    // Update classifier state (enabled/theme) BEFORE scanning shadow roots so queued shadow scans are not cleared
+    syncIcons(document.body);
+    scanDynamicShadowRoots(document.body);
+  }
+
+  // Dynamic-mode element override style. Invert mode's override rules live in dark-mode.css
+  // (scoped to html[data-dark-inverter="on"]), so these rules are scoped to Dynamic mode only.
+  // A Dynamic override inverts the picked element (useful for canvas, logos, sprite icons);
+  // raster media inside it are counter-inverted back so photos and video keep their real colors.
+  const OVERRIDE_MEDIA = "img, video, canvas, iframe, embed, object, picture, svg image";
   let overrideStyleEl = null;
+
+  function buildOverrideCss() {
+    const scope = ':is(html[data-dark-inverter-dynamic="dark"], html[data-dark-inverter-dynamic="light"])';
+    return [
+      `${scope} [data-dark-inverter-override="invert"] { filter: invert(1) hue-rotate(180deg) !important; }`,
+      `${scope} [data-dark-inverter-override="invert"] :where(${OVERRIDE_MEDIA}) { filter: invert(1) hue-rotate(180deg) !important; }`,
+      // Media nested inside counter-inverted media must not be flipped a third time
+      `${scope} [data-dark-inverter-override="invert"] :where(${OVERRIDE_MEDIA}) :where(${OVERRIDE_MEDIA}) { filter: none !important; }`,
+    ].join("\n");
+  }
 
   function ensureOverrideStyle() {
     if (overrideStyleEl && overrideStyleEl.isConnected) return;
-    overrideStyleEl = document.createElement("style");
-    overrideStyleEl.setAttribute("data-dark-inverter-override-style", "1");
-    overrideStyleEl.textContent = `
-[data-dark-inverter-override="invert"] {
-  filter: invert(1) hue-rotate(180deg) !important;
-}
-[data-dark-inverter-override="invert"] img,
-[data-dark-inverter-override="invert"] svg,
-[data-dark-inverter-override="invert"] canvas {
-  filter: none !important;
-}
-[data-dark-inverter-override="none"] {
-  filter: none !important;
-}
-[data-dark-inverter-override="none"] img,
-[data-dark-inverter-override="none"] svg,
-[data-dark-inverter-override="none"] canvas {
-  filter: none !important;
-}
-`;
-    document.head.appendChild(overrideStyleEl);
+    // document.head can still be null at document_start — fall back to <html>
+    const container = document.head || document.documentElement;
+    if (!container) return;
+    if (!overrideStyleEl) {
+      overrideStyleEl = document.createElement("style");
+      overrideStyleEl.setAttribute("data-dark-inverter-override-style", "1");
+      overrideStyleEl.textContent = buildOverrideCss();
+    }
+    container.appendChild(overrideStyleEl);
+  }
+
+  /** Site-fix CSS (Dynamic invert targets, Invert-mode counter-inversion exemptions), scoped per mode. */
+  function ensureSiteFixStyle() {
+    const css = siteFixesApi && currentSiteFixes ? siteFixesApi.buildSiteFixCss(currentSiteFixes) : "";
+    if (!css) {
+      removeSiteFixStyle();
+      return;
+    }
+    const container = document.head || document.documentElement;
+    if (!container) return;
+    if (!siteFixStyleEl) {
+      siteFixStyleEl = document.createElement("style");
+      siteFixStyleEl.setAttribute("data-dark-inverter-fixes", "1");
+    }
+    if (siteFixStyleEl.textContent !== css) siteFixStyleEl.textContent = css;
+    if (!siteFixStyleEl.isConnected) container.appendChild(siteFixStyleEl);
+  }
+
+  function removeSiteFixStyle() {
+    if (siteFixStyleEl) {
+      siteFixStyleEl.remove();
+      siteFixStyleEl = null;
+    }
   }
 
   function removeOverrideStyle() {
@@ -168,8 +272,8 @@
   }
 
   function scanSubtree(root) {
-    if (currentMode !== "invert" || !root) return;
-    if (root.nodeType === Node.ELEMENT_NODE && SKIP_SUBTREE_TAGS.has(root.tagName)) return;
+    if (currentMode !== "invert" || invertSkipped || !root) return;
+    if (root.nodeType === Node.ELEMENT_NODE && SKIP_SUBTREE_TAGS.has(root.tagName.toUpperCase())) return;
 
     const isTopLevel = scanDepth === 0;
     const hadPending = isTopLevel && observer ? observer.takeRecords() : [];
@@ -221,7 +325,7 @@
           NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
           {
             acceptNode(node) {
-              if (node.nodeType === Node.ELEMENT_NODE && SKIP_SUBTREE_TAGS.has(node.tagName)) {
+              if (node.nodeType === Node.ELEMENT_NODE && SKIP_SUBTREE_TAGS.has(node.tagName.toUpperCase())) {
                 return NodeFilter.FILTER_REJECT;
               }
               return NodeFilter.FILTER_ACCEPT;
@@ -302,13 +406,31 @@
     if (currentMode === "off" || !Array.isArray(currentOverrides) || currentOverrides.length === 0) {
       return;
     }
-    ensureOverrideStyle();
+    if (currentMode === "dynamic" && dynamicEngine && dynamicEngine.getTargetTheme() === "skip") {
+      return;
+    }
+    if (currentMode === "invert" && invertSkipped) {
+      return;
+    }
+    if (currentMode === "dynamic") ensureOverrideStyle();
     for (const o of currentOverrides) {
       if (!o || !o.enabled || typeof o.selector !== "string") continue;
+      const action = o.action === "keep" || o.action === "contrast" ? o.action : "invert";
       try {
         document.querySelectorAll(o.selector).forEach((el) => {
           if (currentMode === "dynamic") {
+            // Dynamic mode: "invert" filter-inverts, "keep" ("none") leaves untouched, "contrast" boosts text clarity
+            const attrVal = action === "keep" ? "none" : action;
+            el.setAttribute("data-dark-inverter-override", attrVal);
+            return;
+          }
+          if (action === "keep") {
+            // Invert mode: counter-invert so element preserves original colors
             el.setAttribute("data-dark-inverter-override", "invert");
+            return;
+          }
+          if (action === "contrast") {
+            el.setAttribute("data-dark-inverter-override", "contrast");
             return;
           }
           const tag = el.tagName.toUpperCase();
@@ -317,7 +439,10 @@
             tag === "G-EMOJI" ||
             el.hasAttribute("data-dark-inverter-bg") ||
             (typeof el.matches === "function" && el.matches(dom.VIDEO_PLAYER_SELECTOR));
-          el.setAttribute("data-dark-inverter-override", isAutoCounterInverted ? "invert" : "none");
+          // Invert mode: an element that is normally counter-inverted (media, bg-image, player) is
+          // released back into the page inversion ("none"); any other element is counter-inverted
+          // so it keeps its original colors ("invert"). See dark-mode.css override rules.
+          el.setAttribute("data-dark-inverter-override", isAutoCounterInverted ? "none" : "invert");
         });
       } catch {
         // Ignore invalid CSS selector
@@ -441,48 +566,78 @@
       clearTimeout(dynamicRefreshTimer);
       dynamicRefreshTimer = null;
     }
+    dynamicObservedRoots.clear();
+    if (attrResumeTimer) {
+      clearTimeout(attrResumeTimer);
+      attrResumeTimer = null;
+    }
+    attrBurstStart = 0;
+    attrBurstCount = 0;
+    attrPausedUntil = 0;
+    if (sheetCheckTimer) {
+      clearTimeout(sheetCheckTimer);
+      sheetCheckTimer = null;
+    }
+    if (sheetPollTimer) {
+      clearInterval(sheetPollTimer);
+      sheetPollTimer = null;
+    }
+    if (themeObserver) {
+      themeObserver.disconnect();
+      themeObserver = null;
+    }
+    if (themeRecheckTimer) {
+      clearTimeout(themeRecheckTimer);
+      themeRecheckTimer = null;
+    }
     dynamicStylesDirty = false;
     dynamicPendingRoots.clear();
+    dynamicDirtyShadowRoots.clear();
     pendingRoots.clear();
   }
 
-  function updateInvertSourceTheme() {
-    if (currentMode !== "invert" || !document.body) return;
-    const htmlEl = document.documentElement;
-    const prevInvert = htmlEl.getAttribute("data-dark-inverter");
-    const prevSource = htmlEl.getAttribute("data-dark-inverter-source");
-    if (prevInvert !== null) htmlEl.removeAttribute("data-dark-inverter");
-    if (prevSource !== null) htmlEl.removeAttribute("data-dark-inverter-source");
-    let isDarkSource = false;
-    try {
-      const bodyStyle = getComputedStyle(document.body);
-      const htmlStyle = getComputedStyle(htmlEl);
-      const effectiveBg =
-        bodyStyle.backgroundColor && bodyStyle.backgroundColor !== "rgba(0, 0, 0, 0)"
-          ? bodyStyle.backgroundColor
-          : htmlStyle.backgroundColor;
-      const textColors = [bodyStyle.color];
-      const contentEl = document.querySelector("main, article, #content, .mw-body, ytd-app");
-      if (contentEl && contentEl !== document.body) {
-        textColors.push(getComputedStyle(contentEl).color);
+  /**
+   * Sites often switch their own theme after load (YouTube toggles html[dark], Reddit html.theme-dark,
+   * apps add class="dark" from localStorage). Re-run "already dark?" detection when those change.
+   */
+  function scheduleThemeRecheck() {
+    if (!siteDetect) return;
+    // Debounced: class churn (scroll/hover state classes on <body>) re-checks once things settle
+    if (themeRecheckTimer) clearTimeout(themeRecheckTimer);
+    themeRecheckTimer = setTimeout(() => {
+      themeRecheckTimer = null;
+      if (currentMode === "dynamic" && dynamicEngine) {
+        dynamicEngine.redetect().then((changed) => {
+          if (!changed) return;
+          clearPreloadShield();
+          if (currentMode === "dynamic" && document.body) rescanDynamicDocument();
+        });
+      } else if (currentMode === "invert") {
+        updateInvertSourceTheme();
       }
-      isDarkSource = dom.detectDarkSourceTheme({ bodyBg: effectiveBg, textColors });
-    } catch {
-      isDarkSource = false;
-    } finally {
-      if (prevInvert !== null) htmlEl.setAttribute("data-dark-inverter", prevInvert);
-      if (isDarkSource) htmlEl.setAttribute("data-dark-inverter-source", "dark");
-      else htmlEl.removeAttribute("data-dark-inverter-source");
+    }, 400);
+  }
+
+  function startThemeObserver() {
+    if (!themeObserver) {
+      themeObserver = new MutationObserver(scheduleThemeRecheck);
+      themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: [...THEME_ATTR_FILTER, "style"] });
+      themeObserver.bodyObserved = false;
+    }
+    if (document.body && !themeObserver.bodyObserved) {
+      themeObserver.observe(document.body, { attributes: true, attributeFilter: THEME_ATTR_FILTER });
+      themeObserver.bodyObserved = true;
     }
   }
 
-  function disableInvertMode() {
-    document.documentElement.removeAttribute("data-dark-inverter");
-    document.documentElement.removeAttribute("data-dark-inverter-source");
-    stopAllObservers();
+  function cleanupInvertDom() {
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    pendingRoots.clear();
     dom.restoreAllManagedTextNodes(managedTextNodes);
     clearOverrides();
-    removeOverrideStyle();
     document.querySelectorAll("[data-dark-inverter-bg]").forEach((el) => {
       el.removeAttribute("data-dark-inverter-bg");
     });
@@ -490,8 +645,58 @@
     observedShadowRoots.clear();
   }
 
+  /**
+   * Invert mode: decide whether the page is already dark. With detection on, an already-dark page is
+   * left alone (no filter); with it off, a dark source keeps the white backdrop so it inverts cleanly.
+   * Runs before <body> exists too (declarative signals only) so dark sites are not inverted on load.
+   */
+  function updateInvertSourceTheme() {
+    if (currentMode !== "invert") return;
+    const htmlEl = document.documentElement;
+    const prevInvert = htmlEl.getAttribute("data-dark-inverter");
+    const prevSource = htmlEl.getAttribute("data-dark-inverter-source");
+    const wasSkipped = invertSkipped;
+    if (prevInvert !== null) htmlEl.removeAttribute("data-dark-inverter");
+    if (prevSource !== null) htmlEl.removeAttribute("data-dark-inverter-source");
+    let verdict = null;
+    try {
+      verdict = dom.detectPageTheme({
+        doc: document,
+        win: window,
+        getCS: (el) => getComputedStyle(el),
+        parseColor: colorEngine ? colorEngine.parseColor : null,
+        relativeLuminance: colorEngine ? colorEngine.relativeLuminance : null,
+        hintSelectors,
+      });
+    } catch {
+      verdict = null;
+    }
+    const isDark = Boolean(verdict && verdict.decided && verdict.dark);
+    invertSkipped = siteDetect && isDark;
+    if (invertSkipped) {
+      cleanupInvertDom();
+      return;
+    }
+    htmlEl.setAttribute("data-dark-inverter", "on");
+    if (isDark) htmlEl.setAttribute("data-dark-inverter-source", "dark");
+    if (wasSkipped && document.body) {
+      scanSubtree(document.body);
+      applyOverrides();
+      startInvertObserver();
+    }
+  }
+
+  function disableInvertMode() {
+    document.documentElement.removeAttribute("data-dark-inverter");
+    document.documentElement.removeAttribute("data-dark-inverter-source");
+    invertSkipped = false;
+    stopAllObservers();
+    cleanupInvertDom();
+    removeOverrideStyle();
+  }
+
   function onDynamicFocusIn(e) {
-    if (currentMode !== "dynamic" || !dynamicEngine || !autoContrastEnabled) return;
+    if (currentMode !== "dynamic" || !dynamicEngine || contrastLevel === "off") return;
     const el = e.target;
     if (!el || el.nodeType !== 1) return;
     const tag = el.tagName;
@@ -504,23 +709,108 @@
     stopAllObservers();
     if (typeof document.removeEventListener === "function") {
       document.removeEventListener("focusin", onDynamicFocusIn, true);
+      document.removeEventListener(PAGE_SHEETS_EVENT, onPageSheetsEvent, true);
+      document.removeEventListener(PAGE_SHADOW_EVENT, onPageShadowEvent, true);
     }
     clearOverrides();
     removeOverrideStyle();
+    if (iconClassifier) iconClassifier.setState({ enabled: false });
     if (dynamicEngine) dynamicEngine.disable();
   }
 
-  function scanDynamicShadowRoots(root) {
-    if (currentMode !== "dynamic" || !dynamicEngine || !root) return;
+  function observeDynamicRoot(root) {
+    if (!dynamicObserver || !root || dynamicObservedRoots.has(root)) return;
+    dynamicObservedRoots.add(root);
+    try {
+      dynamicObserver.observe(root, DYNAMIC_OBSERVER_OPTIONS);
+    } catch {
+      // Ignore
+    }
+  }
+
+  /** Processes and observes every shadow root under root, including shadow roots nested inside them. */
+  function scanDynamicShadowRoots(root, depth = 0) {
+    if (currentMode !== "dynamic" || !dynamicEngine || !root || depth > 12) return;
+    const visit = (sr) => {
+      dynamicEngine.processShadowRoot(sr);
+      observeDynamicRoot(sr);
+      if (iconClassifier) iconClassifier.scan(sr);
+      scanDynamicShadowRoots(sr, depth + 1);
+    };
     if (root.nodeType === Node.ELEMENT_NODE) {
       const ownSr = getShadowRoot(root);
-      if (ownSr) dynamicEngine.processShadowRoot(ownSr);
+      if (ownSr) visit(ownSr);
     }
     const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
     for (const el of all) {
       const sr = getShadowRoot(el);
-      if (sr) dynamicEngine.processShadowRoot(sr);
+      if (sr) visit(sr);
     }
+  }
+
+  function scheduleSheetCheck(delay) {
+    if (sheetCheckTimer || currentMode !== "dynamic" || !dynamicEngine) return;
+    sheetCheckTimer = setTimeout(() => {
+      sheetCheckTimer = null;
+      if (currentMode !== "dynamic" || !dynamicEngine) return;
+      dynamicEngine.checkSheetChanges().catch(() => {});
+    }, delay);
+  }
+
+  function onPageSheetsEvent() {
+    scheduleSheetCheck(40);
+  }
+
+  function onPageShadowEvent(e) {
+    if (currentMode !== "dynamic") return;
+    const host = e && e.target;
+    if (!host || host.nodeType !== Node.ELEMENT_NODE || !host.isConnected) return;
+    // The new shadow root is usually still empty; the refresh below scans it once filled
+    dynamicPendingRoots.add(host);
+    scheduleDynamicRefresh();
+  }
+
+  function startSheetPolling() {
+    if (sheetPollTimer) return;
+    sheetPollTimer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      scheduleSheetCheck(0);
+    }, SHEET_POLL_MS);
+  }
+
+  function isEngineNode(node) {
+    return (
+      node &&
+      node.nodeType === Node.ELEMENT_NODE &&
+      (node.hasAttribute("data-dark-inverter-dynamic") ||
+        node.hasAttribute("data-dark-inverter-dynamic-base") ||
+        node.hasAttribute("data-dark-inverter-shadow") ||
+        node.hasAttribute("data-dark-inverter-fixes") ||
+        node.hasAttribute("data-dark-inverter-override-style"))
+    );
+  }
+
+  /** Returns true when an attribute/text re-check may run now (rate limit for churny pages). */
+  function takeAttrBudget() {
+    const now = Date.now();
+    if (now < attrPausedUntil) return false;
+    if (now - attrBurstStart > ATTR_BURST_WINDOW_MS) {
+      attrBurstStart = now;
+      attrBurstCount = 0;
+    }
+    attrBurstCount++;
+    if (attrBurstCount <= ATTR_BURST_LIMIT) return true;
+    attrPausedUntil = attrBurstStart + ATTR_BURST_WINDOW_MS;
+    if (!attrResumeTimer) {
+      attrResumeTimer = setTimeout(() => {
+        attrResumeTimer = null;
+        if (currentMode === "dynamic" && document.body) {
+          dynamicPendingRoots.add(document.body);
+          scheduleDynamicRefresh();
+        }
+      }, Math.max(0, attrPausedUntil - now));
+    }
+    return false;
   }
 
   function scheduleDynamicRefresh() {
@@ -529,11 +819,22 @@
       dynamicRefreshTimer = null;
       if (currentMode !== "dynamic" || !dynamicEngine) {
         dynamicPendingRoots.clear();
+        dynamicDirtyShadowRoots.clear();
         dynamicStylesDirty = false;
         return;
       }
+      // Prune detached shadow roots so long-lived SPAs don't accumulate observers
+      for (const r of Array.from(dynamicObservedRoots)) {
+        if (r !== document.documentElement && (!r || (r.host && !r.host.isConnected))) {
+          dynamicObservedRoots.delete(r);
+        }
+      }
       const rescanStylesheets = dynamicStylesDirty;
       dynamicStylesDirty = false;
+      const dirtyShadows = Array.from(dynamicDirtyShadowRoots).filter(
+        (sr) => sr && (!sr.host || sr.host.isConnected)
+      );
+      dynamicDirtyShadowRoots.clear();
       const roots = deduplicatePendingRoots(Array.from(dynamicPendingRoots)).filter(
         (r) => r.isConnected
       );
@@ -542,47 +843,108 @@
       if (currentOverrides.length > 0) applyOverrides();
       dynamicEngine
         .refresh({
-          autoContrast: autoContrastEnabled,
+          contrastLevel,
           rescanStylesheets,
           roots: roots.length > 0 ? roots : undefined,
         })
         .then(() => {
           if (currentMode !== "dynamic") return;
+          syncIcons(null);
+          for (const sr of dirtyShadows) {
+            if (sr.host && !sr.host.isConnected) continue;
+            dynamicEngine.processShadowRoot(sr);
+          }
           for (const r of roots) {
-            if (r.isConnected) scanDynamicShadowRoots(r);
+            if (!r.isConnected) continue;
+            scanDynamicShadowRoots(r);
+            if (iconClassifier) iconClassifier.scan(r);
           }
         });
     }, 120);
   }
 
-  function startDynamicObserver() {
-    if (dynamicObserver || !document.documentElement) return;
-    dynamicObserver = new MutationObserver((mutations) => {
-      if (currentMode !== "dynamic") return;
-      let dirty = false;
-      for (const m of mutations) {
-        if (m.type === "childList") {
-          for (const added of m.addedNodes) {
-            if (added.nodeType !== Node.ELEMENT_NODE) continue;
+  function handleDynamicMutations(mutations) {
+    if (currentMode !== "dynamic" || !dynamicEngine) return;
+    const htmlEl = document.documentElement;
+    const bodyEl = document.body;
+    let dirty = false;
+    let changedEls = null;
+    const noteChanged = (el) => {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE || el === htmlEl || el === bodyEl) return;
+      if (!changedEls) changedEls = new Set();
+      changedEls.add(el);
+    };
+    const noteStyleDirty = (node) => {
+      const rootNode = node && typeof node.getRootNode === "function" ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) {
+        dynamicDirtyShadowRoots.add(rootNode);
+      } else {
+        dynamicStylesDirty = true;
+      }
+      dirty = true;
+    };
+    for (const m of mutations) {
+      const target = m.target;
+      if (m.type === "childList") {
+        if (target && target.nodeType === Node.ELEMENT_NODE && target.tagName === "STYLE") {
+          // <style> text replaced/appended (CSS-in-JS, HMR)
+          if (!isEngineNode(target)) noteStyleDirty(target);
+          continue;
+        }
+        for (const added of m.addedNodes) {
+          if (added.nodeType === Node.TEXT_NODE) {
+            noteChanged(target);
+            continue;
+          }
+          if (added.nodeType !== Node.ELEMENT_NODE || isEngineNode(added)) continue;
+          if (added.tagName === "STYLE" || added.tagName === "LINK") {
+            noteStyleDirty(added);
+          } else {
             if (
-              added.hasAttribute("data-dark-inverter-dynamic") ||
-              added.hasAttribute("data-dark-inverter-dynamic-base")
+              typeof added.querySelector === "function" &&
+              added.querySelector('style, link[rel~="stylesheet"]')
             ) {
-              continue;
+              noteStyleDirty(added);
             }
-            if (added.tagName === "STYLE" || added.tagName === "LINK") {
-              dynamicStylesDirty = true;
-              dirty = true;
-            } else {
-              dynamicPendingRoots.add(added);
-              dirty = true;
-            }
+            dynamicPendingRoots.add(added);
+          }
+          dirty = true;
+        }
+        for (const removed of m.removedNodes) {
+          if (
+            removed.nodeType === Node.ELEMENT_NODE &&
+            (removed.tagName === "STYLE" || removed.tagName === "LINK") &&
+            !isEngineNode(removed)
+          ) {
+            noteStyleDirty(target); // drop the rewritten copy of a removed sheet
           }
         }
+      } else if (m.type === "characterData") {
+        const parent = target && target.parentNode;
+        if (!parent || parent.nodeType !== Node.ELEMENT_NODE) continue;
+        if (parent.tagName === "STYLE") {
+          if (!isEngineNode(parent)) noteStyleDirty(parent);
+        } else {
+          noteChanged(parent);
+        }
+      } else if (m.type === "attributes") {
+        if (!target || target.nodeType !== Node.ELEMENT_NODE) continue;
+        // Our own inline writes would otherwise re-trigger a pass forever
+        if (m.attributeName === "style" && dynamicEngine.isOwnStyleState(target)) continue;
+        noteChanged(target);
       }
-      if (dirty) scheduleDynamicRefresh();
-    });
-    dynamicObserver.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    if (changedEls && takeAttrBudget()) {
+      for (const el of changedEls) dynamicPendingRoots.add(el);
+      dirty = true;
+    }
+    if (dirty) scheduleDynamicRefresh();
+  }
+
+  function startDynamicObserver() {
+    if (dynamicObserver || !document.documentElement) return;
+    dynamicObserver = new MutationObserver(handleDynamicMutations);
+    observeDynamicRoot(document.documentElement);
   }
 
   async function enableDynamicMode() {
@@ -591,26 +953,38 @@
       return;
     }
     applyOverrides();
-    await dynamicEngine.enable({ autoContrast: autoContrastEnabled });
+    await dynamicEngine.enable({
+      contrastLevel,
+      theme: siteMode === "light" ? "light" : "dark",
+      detect: siteDetect,
+      hints: hintSelectors,
+    });
     if (currentMode !== "dynamic") return;
+    startDynamicObserver();
+    syncIcons(null);
     if (document.body) {
-      scanDynamicShadowRoots(document.body);
+      rescanDynamicDocument();
       clearPreloadShield();
     }
     if (typeof document.addEventListener === "function") {
       document.addEventListener("focusin", onDynamicFocusIn, true);
+      document.addEventListener(PAGE_SHEETS_EVENT, onPageSheetsEvent, true);
+      document.addEventListener(PAGE_SHADOW_EVENT, onPageShadowEvent, true);
     }
-    startDynamicObserver();
+    startSheetPolling();
+    startThemeObserver();
   }
 
   function enableInvertMode() {
     clearPreloadShield();
-    document.documentElement.setAttribute("data-dark-inverter", "on");
+    updateInvertSourceTheme();
+    startThemeObserver();
     if (document.body) {
-      updateInvertSourceTheme();
-      scanSubtree(document.body);
-      applyOverrides();
-      startInvertObserver();
+      if (!invertSkipped) {
+        scanSubtree(document.body);
+        applyOverrides();
+        startInvertObserver();
+      }
       return;
     }
     if (!bodyWaitObserver) {
@@ -619,10 +993,13 @@
           bodyWaitObserver.disconnect();
           bodyWaitObserver = null;
           if (currentMode === "invert") {
+            startThemeObserver();
             updateInvertSourceTheme();
-            scanSubtree(document.body);
-            applyOverrides();
-            startInvertObserver();
+            if (!invertSkipped) {
+              scanSubtree(document.body);
+              applyOverrides();
+              startInvertObserver();
+            }
           }
         }
       });
@@ -630,19 +1007,29 @@
     }
   }
 
-  async function applyMode(nextMode, overrides, autoContrast) {
+  async function applyMode(nextMode, overrides, level, detect) {
     currentOverrides = Array.isArray(overrides) ? overrides : [];
-    autoContrastEnabled = autoContrast !== false;
+    contrastLevel = matcher.resolveContrastLevel({ contrastLevel: level });
+    const prevSiteMode = siteMode;
+    const prevDetect = siteDetect;
+    siteMode = nextMode === "invert" || nextMode === "light" ? nextMode : "dynamic";
+    siteDetect = detect !== false;
 
-    const targetMode = nextMode === "invert" ? "invert" : nextMode === "dynamic" ? "dynamic" : "off";
+    // "dynamic" and "light" both run the CSS engine (different target theme); "invert" uses filters
+    const targetMode =
+      nextMode === "invert" ? "invert" : nextMode === "dynamic" || nextMode === "light" ? "dynamic" : "off";
 
     if (targetMode === "off") {
       clearPreloadShield();
       if (currentMode === "invert") disableInvertMode();
       else if (currentMode === "dynamic") disableDynamicMode();
       currentMode = "off";
+      removeSiteFixStyle();
       return;
     }
+
+    // Scoped by the <html> mode attributes, so it is inert until a mode actually applies
+    ensureSiteFixStyle();
 
     if (currentMode !== targetMode) {
       if (currentMode === "invert") disableInvertMode();
@@ -659,9 +1046,20 @@
 
     if (currentMode === "dynamic" && dynamicEngine) {
       applyOverrides();
-      await dynamicEngine.refresh({ autoContrast: autoContrastEnabled });
-    } else if (currentMode === "invert" && document.body) {
-      applyOverrides();
+      await dynamicEngine.refresh({
+        contrastLevel,
+        theme: siteMode === "light" ? "light" : "dark",
+        detect: siteDetect,
+        hints: hintSelectors,
+      });
+      clearPreloadShield();
+      if (currentMode === "dynamic") {
+        applyOverrides();
+        if (document.body) rescanDynamicDocument();
+      }
+    } else if (currentMode === "invert") {
+      if (prevDetect !== siteDetect || prevSiteMode !== siteMode) updateInvertSourceTheme();
+      if (document.body && !invertSkipped) applyOverrides();
     }
   }
 
@@ -685,17 +1083,32 @@
   }
 
   async function syncFromStorage() {
+    const seq = ++syncSeq;
     try {
-      const {
-        darkSites = [],
-        overrides = {},
-        autoContrast = true,
-      } = await chrome.storage.local.get(["darkSites", "overrides", "autoContrast"]);
+      const stored = await chrome.storage.local.get([
+        "darkSites",
+        "overrides",
+        "contrastLevel",
+        "autoContrast",
+        "smartIcons",
+      ]);
+      if (seq !== syncSeq) return;
+      smartIcons = stored.smartIcons !== false;
+      const darkSites = stored.darkSites || [];
+      const overrides = stored.overrides || {};
       const href = location.href;
       lastUrl = href;
-      const mode = matcher.resolveSiteMode(darkSites, href);
+      const settings = matcher.resolveSiteSettings(darkSites, href);
       const siteOverrides = collectMatchingOverrides(overrides, href, location.origin);
-      await applyMode(mode || "off", siteOverrides, autoContrast);
+      currentSiteFixes = settings && siteFixesApi ? siteFixesApi.resolveSiteFixes(href, matcher) : null;
+      hintSelectors = currentSiteFixes ? Array.from(currentSiteFixes.darkHints) : [];
+      if (dynamicEngine) dynamicEngine.setSiteFixes(currentSiteFixes);
+      await applyMode(
+        settings ? settings.mode : "off",
+        siteOverrides,
+        matcher.resolveContrastLevel(stored, settings ? settings.contrast : null),
+        settings ? settings.detect : true
+      );
     } catch {
       clearPreloadShield();
     }
@@ -717,15 +1130,21 @@
       () => {
         if (currentMode === "invert" && document.body) {
           updateInvertSourceTheme();
-          scanSubtree(document.body);
-          applyOverrides();
+          if (!invertSkipped) {
+            scanSubtree(document.body);
+            applyOverrides();
+          }
         } else if (currentMode === "dynamic" && dynamicEngine) {
           applyOverrides();
+          startThemeObserver();
           dynamicEngine
-            .refresh({ autoContrast: autoContrastEnabled, redetectTheme: true })
+            .refresh({ contrastLevel, redetectTheme: true })
             .then(() => {
               clearPreloadShield();
-              if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
+              if (currentMode === "dynamic") {
+                applyOverrides();
+                if (document.body) rescanDynamicDocument();
+              }
             });
         }
       },
@@ -738,15 +1157,20 @@
     () => {
       if (currentMode === "invert" && document.body) {
         updateInvertSourceTheme();
-        scanSubtree(document.body);
-        applyOverrides();
+        if (!invertSkipped) {
+          scanSubtree(document.body);
+          applyOverrides();
+        }
       } else if (currentMode === "dynamic" && dynamicEngine) {
         applyOverrides();
         dynamicEngine
-          .refresh({ autoContrast: autoContrastEnabled, redetectTheme: true })
+          .refresh({ contrastLevel, redetectTheme: true })
           .then(() => {
             clearPreloadShield();
-            if (currentMode === "dynamic" && document.body) scanDynamicShadowRoots(document.body);
+            if (currentMode === "dynamic") {
+              applyOverrides();
+              if (document.body) rescanDynamicDocument();
+            }
           });
       }
     },
@@ -771,7 +1195,18 @@
     return { ok: true, activeRules, totalRules, matchedElements: matched.size };
   }
 
+  function getPageState() {
+    let theme = "off";
+    if (currentMode === "dynamic" && dynamicEngine) theme = dynamicEngine.getTargetTheme();
+    else if (currentMode === "invert") theme = invertSkipped ? "skip" : "dark";
+    return { ok: true, mode: currentMode, siteMode, detect: siteDetect, theme };
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === "page-state") {
+      sendResponse(getPageState());
+      return false;
+    }
     if (msg?.type === "sync") {
       syncFromStorage().then(() => sendResponse({ ok: true }));
       return true;

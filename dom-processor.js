@@ -93,42 +93,202 @@
 
   const companionTextNodes = new WeakSet();
 
-  function parseCssColor(colorStr) {
-    if (typeof colorStr !== "string") return null;
-    const m = colorStr
-      .trim()
-      .match(/^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/i);
-    if (!m) return null;
-    const r = Number(m[1]);
-    const g = Number(m[2]);
-    const b = Number(m[3]);
-    const a = m[4] === undefined ? 1 : Number(m[4]);
-    if (![r, g, b, a].every(Number.isFinite)) return null;
-    const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-    return { r, g, b, a, lum };
+  // Class tokens / attribute values sites use to declare their own theme (Tailwind `html.dark`,
+  // Reddit `html.theme-dark`, YouTube `html[dark]`, Bootstrap `data-bs-theme`, GitHub `data-color-mode`, ...)
+  const DARK_CLASS_TOKENS = new Set([
+    "dark", "dark-mode", "darkmode", "dark-theme", "theme-dark", "mode-dark", "is-dark", "night-mode", "nightmode",
+  ]);
+  const LIGHT_CLASS_TOKENS = new Set([
+    "light", "light-mode", "lightmode", "light-theme", "theme-light", "mode-light", "is-light",
+  ]);
+  const THEME_ATTRS = ["data-theme", "data-color-mode", "data-bs-theme", "data-mode", "data-color-scheme", "theme"];
+  const SAMPLE_GRID = 4;
+  const MEDIA_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "PICTURE", "SVG", "IFRAME", "EMBED", "OBJECT"]);
+
+  function readDeclaredTheme(el) {
+    if (!el || el.nodeType !== 1) return null;
+    if (el.tagName && el.tagName.toUpperCase() === "HTML" && el.hasAttribute("dark")) {
+      const dv = (el.getAttribute("dark") || "").trim().toLowerCase();
+      if (dv !== "false" && dv !== "0" && dv !== "off") return "dark";
+    }
+    for (const attr of THEME_ATTRS) {
+      const v = (el.getAttribute(attr) || "").trim().toLowerCase();
+      if (!v) continue;
+      if (attr === "data-color-scheme") {
+        const parsed = parseColorSchemeValue(v);
+        if (parsed) return parsed;
+        continue;
+      }
+      if (v === "dark" || v.startsWith("dark") || v.endsWith("-dark") || v === "night") return "dark";
+      if (v === "light" || v.startsWith("light") || v.endsWith("-light") || v === "day") return "light";
+    }
+    const cls = el.classList ? Array.from(el.classList) : String(el.getAttribute("class") || "").split(/\s+/);
+    let light = false;
+    for (const token of cls) {
+      const t = token.toLowerCase();
+      if (DARK_CLASS_TOKENS.has(t)) return "dark";
+      if (LIGHT_CLASS_TOKENS.has(t)) light = true;
+    }
+    return light ? "light" : null;
+  }
+
+  function parseColorSchemeValue(value) {
+    const tokens = String(value || "").toLowerCase().split(/[\s,]+/).filter(Boolean);
+    const hasDark = tokens.includes("dark");
+    const hasLight = tokens.includes("light");
+    if (hasDark && !hasLight) return "dark";
+    if (hasLight && !hasDark) return "light";
+    return null; // "normal", "light dark", empty: not decisive
   }
 
   /**
-   * Determines whether the page's pre-filter source theme is natively dark (e.g. YouTube Dark Mode,
-   * dark wikis with semi-transparent overlays) so dark-mode.css uses matching backdrop/base colors.
+   * Decides whether a page already renders with a dark theme, so the extension can leave it alone
+   * (as Dark Reader's detector, Chromium Auto Dark and Safari Adaptive Dark Mode do).
+   * Ladder (first decisive rung wins):
+   *   1. site hint selectors (bundled site fixes)
+   *   2. theme declared on <html>/<body> via class tokens / data-theme-like attributes / html[dark]
+   *   3. strict <meta name="color-scheme" content="dark">
+   *   4. computed `color-scheme` on <html> (caller must have disabled the extension's own styles)
+   *   5. a 4x4 elementFromPoint grid of effective background luminance (WCAG relative luminance),
+   *      weighted with the root/body background
+   * Returns { dark: boolean, decided: boolean, reason: string }. `decided` is false when nothing could
+   * be measured yet (e.g. no <body> at document_start).
    */
-  function detectDarkSourceTheme({ bodyBg = "", textColors = [] } = {}) {
-    let sawLightText = false;
-    let sawDarkText = false;
-    for (const c of textColors) {
-      const parsed = parseCssColor(c);
-      if (!parsed || parsed.a < 0.5) continue;
-      if (parsed.lum > 0.55) sawLightText = true;
-      else if (parsed.lum < 0.4) sawDarkText = true;
+  function detectPageTheme({
+    doc,
+    win,
+    getCS,
+    parseColor,
+    relativeLuminance,
+    hintSelectors = [],
+  } = {}) {
+    const d = doc || (typeof document !== "undefined" ? document : null);
+    if (!d || !d.documentElement) return { dark: false, decided: false, reason: "no-document" };
+    const cs = getCS || ((el) => getComputedStyle(el));
+    const html = d.documentElement;
+    const body = d.body;
+
+    for (const sel of hintSelectors) {
+      try {
+        if (sel && d.querySelector(sel)) return { dark: true, decided: true, reason: `hint:${sel}` };
+      } catch {
+        // Invalid hint selector
+      }
     }
 
-    if (sawLightText) return true;
+    const htmlDeclared = readDeclaredTheme(html);
+    const bodyDeclared = readDeclaredTheme(body);
+    // Let explicit dark on <body> override stale light on <html> (common SSR pattern)
+    const declared = bodyDeclared === "dark" ? "dark" : htmlDeclared || bodyDeclared;
+    if (declared) return { dark: declared === "dark", decided: true, reason: `declared:${declared}` };
 
-    const bg = parseCssColor(bodyBg);
-    if (bg && bg.a >= 0.5 && bg.lum < 0.4 && !sawDarkText) {
-      return true;
+    const meta = d.querySelector('meta[name="color-scheme" i]') || d.querySelector('meta[name="color-scheme"]');
+    const metaScheme = meta ? parseColorSchemeValue(meta.getAttribute("content")) : null;
+    if (metaScheme === "dark") return { dark: true, decided: true, reason: "meta-color-scheme" };
+
+    let rawRootScheme = "";
+    let rootScheme = null;
+    try {
+      rawRootScheme = String(cs(html).colorScheme || "").toLowerCase();
+      rootScheme = parseColorSchemeValue(rawRootScheme);
+    } catch {
+      rawRootScheme = "";
+      rootScheme = null;
     }
-    return false;
+    if (rootScheme === "dark") return { dark: true, decided: true, reason: "computed-color-scheme" };
+
+    if (!body || typeof parseColor !== "function" || typeof relativeLuminance !== "function") {
+      return { dark: false, decided: false, reason: "no-body" };
+    }
+
+    const lumOf = (c) => relativeLuminance(c.r, c.g, c.b);
+    const osDark = Boolean(
+      win && typeof win.matchMedia === "function" && win.matchMedia("(prefers-color-scheme: dark)").matches
+    );
+    const uaDarkCanvas = rawRootScheme.split(/[\s,]+/).includes("dark") && osDark;
+    const defaultCanvas = uaDarkCanvas ? { r: 18, g: 18, b: 18, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+
+    const compositeOverCanvas = (fg, bg) => {
+      const a = fg.a ?? 1;
+      return {
+        r: Math.round(fg.r * a + bg.r * (1 - a)),
+        g: Math.round(fg.g * a + bg.g * (1 - a)),
+        b: Math.round(fg.b * a + bg.b * (1 - a)),
+        a: 1,
+      };
+    };
+    const solidBg = (el) => {
+      try {
+        const c = parseColor(cs(el).backgroundColor);
+        return c && c.a >= 0.75 ? c : null;
+      } catch {
+        return null;
+      }
+    };
+    const rootBgRaw = solidBg(body) || solidBg(html) || null;
+    const canvas = rootBgRaw
+      ? (rootBgRaw.a >= 0.99 ? rootBgRaw : compositeOverCanvas(rootBgRaw, defaultCanvas))
+      : defaultCanvas;
+
+    const w = (win && win.innerWidth) || html.clientWidth || 0;
+    const h = (win && win.innerHeight) || html.clientHeight || 0;
+    if (!rootBgRaw && (w <= 0 || h <= 0)) {
+      return { dark: false, decided: false, reason: "no-viewport" };
+    }
+
+    let darkVotes = 0;
+    let lightVotes = 0;
+    const vote = (lum, weight) => {
+      if (lum < 0.2) darkVotes += weight;
+      else if (lum > 0.4) lightVotes += weight;
+    };
+    vote(lumOf(canvas), 2);
+
+    const deepElementAt = (x, y) => {
+      let el = d.elementFromPoint(x, y);
+      let depth = 0;
+      while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === "function" && depth++ < 6) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+      }
+      return el;
+    };
+
+    let samples = 0;
+    if (w > 0 && h > 0 && typeof d.elementFromPoint === "function") {
+      for (let i = 0; i < SAMPLE_GRID; i++) {
+        for (let j = 0; j < SAMPLE_GRID; j++) {
+          let el = null;
+          try {
+            el = deepElementAt(((i + 0.5) / SAMPLE_GRID) * w, ((j + 0.5) / SAMPLE_GRID) * h);
+          } catch {
+            el = null;
+          }
+          if (!el) continue;
+          if (el.tagName && MEDIA_TAGS.has(el.tagName.toUpperCase())) el = el.parentElement;
+          let bg = null;
+          for (
+            let cur = el;
+            cur && cur.nodeType === 1;
+            cur = cur.parentElement || (typeof cur.getRootNode === "function" ? cur.getRootNode().host : null)
+          ) {
+            const c = solidBg(cur);
+            if (c) {
+              bg = c.a >= 0.99 ? c : compositeOverCanvas(c, canvas);
+              break;
+            }
+          }
+          vote(lumOf(bg || canvas), 1);
+          samples++;
+        }
+      }
+    }
+    return {
+      dark: darkVotes > lightVotes,
+      decided: true,
+      reason: `sampled:${samples}:dark=${darkVotes}:light=${lightVotes}`,
+    };
   }
 
   function containsColorEmoji(text) {
@@ -160,7 +320,7 @@
 
   function shouldSkipEmojiParent(parentEl, getDisplayFn) {
     if (!parentEl || parentEl.nodeType !== 1) return true;
-    if (SKIP_EMOJI_TAGS.has(parentEl.tagName)) return true;
+    if (SKIP_EMOJI_TAGS.has(parentEl.tagName.toUpperCase())) return true;
     if (parentEl.isContentEditable) return true;
     if (typeof parentEl.closest === "function" && parentEl.closest(SKIP_EMOJI_ANCESTOR_SELECTOR)) {
       return true;
@@ -267,7 +427,7 @@
   function shouldMarkBackgroundElement(el, bgValue) {
     if (!el || el.nodeType !== 1) return false;
     if (!hasRealBackgroundUrl(bgValue)) return false;
-    if (BG_EXCLUDED_TAGS.has(el.tagName)) return false;
+    if (BG_EXCLUDED_TAGS.has(el.tagName.toUpperCase())) return false;
     if (
       el.parentElement &&
       typeof el.parentElement.closest === "function" &&
@@ -295,27 +455,31 @@
       ':host-context([data-dark-inverter="on"]) iframe {',
       "  color-scheme: normal !important;",
       "}",
-      `:host-context([data-dark-inverter="on"]) :where(${ancestors}) :where(${media}) {`,
+      // Top-layer modal dialogs / popovers inside shadow roots escape the root filter (see dark-mode.css)
+      ':host-context([data-dark-inverter="on"]) :where(dialog:modal, :popover-open):not(:where(img, video, iframe, canvas, embed, object, [data-dark-inverter-bg], [data-dark-inverter-override="none"])) {',
+      "  filter: invert(100%) hue-rotate(180deg) !important;",
+      "}",
+      `:host-context([data-dark-inverter="on"]) :where(${ancestors}):not([data-dark-inverter-override="none"]) :where(${media}) {`,
       "  filter: none !important;",
       "}",
       // Cancel shadow counter-inversion when the shadow host or a light-DOM ancestor is already counter-inverted
       `:host([data-dark-inverter-override="invert"]) :where(${media}),`,
-      `:host([data-dark-inverter-bg]) :where(${media}),`,
+      `:host([data-dark-inverter-bg]:not([data-dark-inverter-override="none"])) :where(${media}),`,
       `:host-context([data-dark-inverter-override="invert"]) :where(${media}),`,
-      `:host-context([data-dark-inverter-bg]) :where(${media}) {`,
+      `:host-context([data-dark-inverter-bg]:not([data-dark-inverter-override="none"])) :where(${media}) {`,
       "  filter: none !important;",
       "}",
       // Reset filters whenever an element inside shadow DOM, the shadow host, or a light-DOM player wrapper enters top-layer fullscreen
       ":host(:fullscreen),",
       ":host(:-webkit-full-screen),",
-      `:host(:fullscreen) :where(${media}),`,
-      `:host(:-webkit-full-screen) :where(${media}),`,
-      `:host-context(:fullscreen) :where(${media}),`,
-      `:host-context(:-webkit-full-screen) :where(${media}),`,
+      `:host(:fullscreen) :where(${media}, dialog:modal, :popover-open),`,
+      `:host(:-webkit-full-screen) :where(${media}, dialog:modal, :popover-open),`,
+      `:host-context(:fullscreen) :where(${media}, dialog:modal, :popover-open),`,
+      `:host-context(:-webkit-full-screen) :where(${media}, dialog:modal, :popover-open),`,
       ':host-context([data-dark-inverter="on"]) :fullscreen,',
       ':host-context([data-dark-inverter="on"]) :-webkit-full-screen,',
-      `:host-context([data-dark-inverter="on"]) :fullscreen :where(${media}),`,
-      `:host-context([data-dark-inverter="on"]) :-webkit-full-screen :where(${media}) {`,
+      `:host-context([data-dark-inverter="on"]) :fullscreen :where(${media}, dialog:modal, :popover-open),`,
+      `:host-context([data-dark-inverter="on"]) :-webkit-full-screen :where(${media}, dialog:modal, :popover-open) {`,
       "  filter: none !important;",
       "}",
     ].join("\n");
@@ -327,8 +491,8 @@
     COUNTER_INVERTED_ANCESTOR_SELECTOR,
     SKIP_EMOJI_ANCESTOR_SELECTOR,
     FALLBACK_EMOJI_RE,
-    parseCssColor,
-    detectDarkSourceTheme,
+    detectPageTheme,
+    readDeclaredTheme,
     containsColorEmoji,
     splitEmojiSegments,
     shouldSkipEmojiParent,
