@@ -5,11 +5,16 @@ html[data-dark-inverter-preload="on"]:root {
   background: #121212 !important;
 }
 
-/* Paint root canvas dark immediately before <body> parses — do NOT force color-scheme: dark here,
-   because color-scheme inherits into <body> and causes native controls (<audio>, inputs) and
-   light-dark() sites to render dark before body's invert() flips them back to light/washed-out gray. */
+/* Invert the ROOT element, not <body> (issue #6). A filter on any other element becomes the containing
+   block for its position: fixed descendants, so consent banners, language pickers and confirmation
+   dialogs were laid out against the full body height and rendered off-screen. The root element is
+   exempt (Filter Effects spec), so fixed UI stays pinned to the viewport.
+   The root background is filtered with it: white here renders as black.
+   Do NOT force color-scheme: dark here — it inherits into the page and makes native controls and
+   light-dark() sites render dark before the filter flips them back to light. */
 html[data-dark-inverter="on"]:root {
-  background: #000 !important;
+  background: #fff !important;
+  filter: invert(100%) hue-rotate(180deg) !important;
 }
 
 /* Zero-specificity fallback white base for <body> on light-source sites that set no body background */
@@ -17,20 +22,14 @@ html[data-dark-inverter="on"]:root {
   background-color: #fff;
 }
 
-/* When inverting an already-dark site (e.g. dark wikis with semi-transparent overlays, YouTube Dark),
-   use a white html backdrop and black zero-specificity body fallback so overlays invert to crisp white
-   instead of muddy gray. */
+/* When inverting an already-dark site on purpose ("Always apply"), use a black root and body fallback
+   (rendered white after inversion) so translucent overlays invert to crisp white instead of muddy gray. */
 html[data-dark-inverter="on"][data-dark-inverter-source="dark"]:root {
-  background: #fff !important;
+  background: #000 !important;
 }
 
 :where(html[data-dark-inverter="on"][data-dark-inverter-source="dark"] body) {
   background-color: #000;
-}
-
-/* Invert page body */
-html[data-dark-inverter="on"]:root body {
-  filter: invert(100%) hue-rotate(180deg) !important;
 }
 
 /* Counter-invert media, dedicated dark video player boxes, raster images inside SVGs,
@@ -122,7 +121,13 @@ html[data-dark-inverter="on"]:root body [data-dark-inverter-override="none"] {
   filter: none !important;
 }
 
-/* Top-layer fullscreen elements escape body's filter — remove all counter-inversion inside fullscreen */
+/* Modal dialogs (<dialog>.showModal()) and popovers render in the top layer, outside the root filter:
+   invert them directly so they match the page; media inside them are counter-inverted by the rules above. */
+html[data-dark-inverter="on"]:root :is(dialog:modal, :popover-open) {
+  filter: invert(100%) hue-rotate(180deg) !important;
+}
+
+/* Top-layer fullscreen elements escape the root filter — remove all counter-inversion inside fullscreen */
 html[data-dark-inverter="on"]:root body :fullscreen,
 html[data-dark-inverter="on"]:root body :-webkit-full-screen,
 html[data-dark-inverter="on"]:root body :fullscreen :where(

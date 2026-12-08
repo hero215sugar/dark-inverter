@@ -405,6 +405,10 @@
       ':host-context([data-dark-inverter="on"]) iframe {',
       "  color-scheme: normal !important;",
       "}",
+      // Top-layer modal dialogs / popovers inside shadow roots escape the root filter (see dark-mode.css)
+      ':host-context([data-dark-inverter="on"]) :is(dialog:modal, :popover-open) {',
+      "  filter: invert(100%) hue-rotate(180deg) !important;",
+      "}",
       `:host-context([data-dark-inverter="on"]) :where(${ancestors}) :where(${media}) {`,
       "  filter: none !important;",
       "}",
