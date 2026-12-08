@@ -1,4 +1,4 @@
-// popup.js — Extension action popup for toggling site dark mode, switching Dynamic/Invert mode, contrast level (Off/AA/AAA), and element picker.
+// popup.js — Extension action popup for toggling site dark mode, switching Dynamic/Invert/Light mode, "skip if already dark", contrast level (Off/AA/AAA), and element picker.
 (function () {
   "use strict";
 
@@ -6,6 +6,9 @@
   const toggleBtn = document.getElementById("toggle");
   const modeDynamicBtn = document.getElementById("modeDynamic");
   const modeInvertBtn = document.getElementById("modeInvert");
+  const modeLightBtn = document.getElementById("modeLight");
+  const detectBtn = document.getElementById("detect");
+  const detectLabel = document.getElementById("detectLabel");
   const contrastBtns = {
     off: document.getElementById("contrastOff"),
     AA: document.getElementById("contrastAA"),
@@ -26,6 +29,8 @@
     selectedMode = matcher.normalizeMode(mode);
     modeDynamicBtn.setAttribute("aria-pressed", selectedMode === "dynamic" ? "true" : "false");
     modeInvertBtn.setAttribute("aria-pressed", selectedMode === "invert" ? "true" : "false");
+    modeLightBtn.setAttribute("aria-pressed", selectedMode === "light" ? "true" : "false");
+    detectLabel.textContent = selectedMode === "light" ? "Skip if already light" : "Skip if already dark";
   }
 
   function setContrastVisual(level) {
@@ -59,6 +64,8 @@
       toggleBtn.disabled = true;
       modeDynamicBtn.disabled = true;
       modeInvertBtn.disabled = true;
+      modeLightBtn.disabled = true;
+      detectBtn.disabled = true;
       pickBtn.disabled = true;
       setSwitchVisual(toggleBtn, false);
       setRuleHint("Unavailable on this page");
@@ -68,19 +75,37 @@
     toggleBtn.disabled = false;
     modeDynamicBtn.disabled = false;
     modeInvertBtn.disabled = false;
+    modeLightBtn.disabled = false;
     pickBtn.disabled = false;
 
     const matched = matcher.findMatchingSites(darkSites, tab.url);
     const active = matched.length > 0;
     setSwitchVisual(toggleBtn, active);
 
-    const resolved = matcher.resolveSiteMode(darkSites, tab.url);
-    setModeVisual(resolved || selectedMode);
+    const settings = matcher.resolveSiteSettings(darkSites, tab.url);
+    setModeVisual(settings ? settings.mode : selectedMode);
+    detectBtn.disabled = !active;
+    setSwitchVisual(detectBtn, settings ? settings.detect : true);
 
     const origin = new URL(tab.url).origin;
     const hints = [];
     if (active && matched.every((m) => m.pattern !== origin)) {
       hints.push(`Rule: ${matched[0].pattern}`);
+    }
+    // Report when the page was left untouched because it already has the wanted theme
+    if (active && tab.id) {
+      try {
+        const state = await chrome.tabs.sendMessage(tab.id, { type: "page-state" });
+        if (state && state.ok && state.theme === "skip") {
+          hints.push(
+            state.siteMode === "light"
+              ? "Page is already light, so it was left unchanged"
+              : "Page is already dark, so it was left unchanged"
+          );
+        }
+      } catch {
+        // Content script not attached yet
+      }
     }
     // Issue #9: On-demand override element match count (computed only when popup opens — zero page-load overhead)
     if (active && tab.id) {
@@ -120,6 +145,19 @@
 
   modeDynamicBtn.addEventListener("click", () => onSelectMode("dynamic"));
   modeInvertBtn.addEventListener("click", () => onSelectMode("invert"));
+  modeLightBtn.addEventListener("click", () => onSelectMode("light"));
+
+  detectBtn.addEventListener("click", async () => {
+    const tab = await getActiveTab();
+    if (!tab?.url || !matcher.isHttpUrl(tab.url)) return;
+    const { darkSites = [] } = await chrome.storage.local.get("darkSites");
+    const settings = matcher.resolveSiteSettings(darkSites, tab.url);
+    if (!settings) return;
+    const updated = matcher.setSiteDetectForUrl(darkSites, tab.url, !settings.detect);
+    await chrome.storage.local.set({ darkSites: updated });
+    // Give the tab a moment to re-apply before reading its state
+    setTimeout(refreshState, 300);
+  });
 
   for (const [level, btn] of Object.entries(contrastBtns)) {
     btn.addEventListener("click", async () => {

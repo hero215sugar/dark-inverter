@@ -93,42 +93,152 @@
 
   const companionTextNodes = new WeakSet();
 
-  function parseCssColor(colorStr) {
-    if (typeof colorStr !== "string") return null;
-    const m = colorStr
-      .trim()
-      .match(/^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/i);
-    if (!m) return null;
-    const r = Number(m[1]);
-    const g = Number(m[2]);
-    const b = Number(m[3]);
-    const a = m[4] === undefined ? 1 : Number(m[4]);
-    if (![r, g, b, a].every(Number.isFinite)) return null;
-    const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-    return { r, g, b, a, lum };
+  // Class tokens / attribute values sites use to declare their own theme (Tailwind `html.dark`,
+  // Reddit `html.theme-dark`, YouTube `html[dark]`, Bootstrap `data-bs-theme`, GitHub `data-color-mode`, ...)
+  const DARK_CLASS_TOKENS = new Set([
+    "dark", "dark-mode", "darkmode", "dark-theme", "theme-dark", "mode-dark", "is-dark", "night-mode", "nightmode",
+  ]);
+  const LIGHT_CLASS_TOKENS = new Set([
+    "light", "light-mode", "lightmode", "light-theme", "theme-light", "mode-light", "is-light",
+  ]);
+  const THEME_ATTRS = ["data-theme", "data-color-mode", "data-bs-theme", "data-mode", "data-color-scheme", "theme"];
+  const SAMPLE_GRID = 4;
+  const MEDIA_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "PICTURE", "SVG", "IFRAME", "EMBED", "OBJECT"]);
+
+  function readDeclaredTheme(el) {
+    if (!el || el.nodeType !== 1) return null;
+    if (el.tagName === "HTML" && el.hasAttribute("dark")) return "dark";
+    for (const attr of THEME_ATTRS) {
+      const v = (el.getAttribute(attr) || "").trim().toLowerCase();
+      if (!v) continue;
+      if (v === "dark" || v.startsWith("dark") || v.endsWith("-dark") || v === "night") return "dark";
+      if (v === "light" || v.startsWith("light") || v.endsWith("-light") || v === "day") return "light";
+    }
+    const cls = el.classList ? Array.from(el.classList) : String(el.getAttribute("class") || "").split(/\s+/);
+    let light = false;
+    for (const token of cls) {
+      const t = token.toLowerCase();
+      if (DARK_CLASS_TOKENS.has(t)) return "dark";
+      if (LIGHT_CLASS_TOKENS.has(t)) light = true;
+    }
+    return light ? "light" : null;
+  }
+
+  function parseColorSchemeValue(value) {
+    const tokens = String(value || "").toLowerCase().split(/[\s,]+/).filter(Boolean);
+    const hasDark = tokens.includes("dark");
+    const hasLight = tokens.includes("light");
+    if (hasDark && !hasLight) return "dark";
+    if (hasLight && !hasDark) return "light";
+    return null; // "normal", "light dark", empty: not decisive
   }
 
   /**
-   * Determines whether the page's pre-filter source theme is natively dark (e.g. YouTube Dark Mode,
-   * dark wikis with semi-transparent overlays) so dark-mode.css uses matching backdrop/base colors.
+   * Decides whether a page already renders with a dark theme, so the extension can leave it alone
+   * (as Dark Reader's detector, Chromium Auto Dark and Safari Adaptive Dark Mode do).
+   * Ladder (first decisive rung wins):
+   *   1. site hint selectors (bundled site fixes)
+   *   2. theme declared on <html>/<body> via class tokens / data-theme-like attributes / html[dark]
+   *   3. strict <meta name="color-scheme" content="dark">
+   *   4. computed `color-scheme` on <html> (caller must have disabled the extension's own styles)
+   *   5. a 4x4 elementFromPoint grid of effective background luminance (WCAG relative luminance),
+   *      weighted with the root/body background
+   * Returns { dark: boolean, decided: boolean, reason: string }. `decided` is false when nothing could
+   * be measured yet (e.g. no <body> at document_start).
    */
-  function detectDarkSourceTheme({ bodyBg = "", textColors = [] } = {}) {
-    let sawLightText = false;
-    let sawDarkText = false;
-    for (const c of textColors) {
-      const parsed = parseCssColor(c);
-      if (!parsed || parsed.a < 0.5) continue;
-      if (parsed.lum > 0.55) sawLightText = true;
-      else if (parsed.lum < 0.4) sawDarkText = true;
+  function detectPageTheme({
+    doc,
+    win,
+    getCS,
+    parseColor,
+    relativeLuminance,
+    hintSelectors = [],
+  } = {}) {
+    const d = doc || (typeof document !== "undefined" ? document : null);
+    if (!d || !d.documentElement) return { dark: false, decided: false, reason: "no-document" };
+    const cs = getCS || ((el) => getComputedStyle(el));
+    const html = d.documentElement;
+    const body = d.body;
+
+    for (const sel of hintSelectors) {
+      try {
+        if (sel && d.querySelector(sel)) return { dark: true, decided: true, reason: `hint:${sel}` };
+      } catch {
+        // Invalid hint selector
+      }
     }
 
-    if (sawLightText) return true;
-
-    const bg = parseCssColor(bodyBg);
-    if (bg && bg.a >= 0.5 && bg.lum < 0.4 && !sawDarkText) {
-      return true;
+    for (const el of [html, body]) {
+      const declared = readDeclaredTheme(el);
+      if (declared) return { dark: declared === "dark", decided: true, reason: `declared:${declared}` };
     }
-    return false;
+
+    const meta = d.querySelector('meta[name="color-scheme"]');
+    const metaScheme = meta ? parseColorSchemeValue(meta.getAttribute("content")) : null;
+    if (metaScheme === "dark") return { dark: true, decided: true, reason: "meta-color-scheme" };
+
+    let rootScheme = null;
+    try {
+      rootScheme = parseColorSchemeValue(cs(html).colorScheme);
+    } catch {
+      rootScheme = null;
+    }
+    if (rootScheme === "dark") return { dark: true, decided: true, reason: "computed-color-scheme" };
+
+    if (!body || typeof parseColor !== "function" || typeof relativeLuminance !== "function") {
+      return { dark: false, decided: false, reason: "no-body" };
+    }
+
+    const lumOf = (c) => relativeLuminance(c.r, c.g, c.b);
+    const opaqueBg = (el) => {
+      try {
+        const c = parseColor(cs(el).backgroundColor);
+        return c && c.a >= 0.9 ? c : null;
+      } catch {
+        return null;
+      }
+    };
+    const rootBg = opaqueBg(body) || opaqueBg(html) || null;
+    // With no painted background the canvas is white, unless the root's color-scheme is dark-only
+    const canvas = rootBg || (rootScheme === "dark" ? { r: 18, g: 18, b: 18, a: 1 } : { r: 255, g: 255, b: 255, a: 1 });
+
+    let darkVotes = 0;
+    let lightVotes = 0;
+    const vote = (lum, weight) => {
+      if (lum < 0.2) darkVotes += weight;
+      else if (lum > 0.4) lightVotes += weight;
+    };
+    vote(lumOf(canvas), 2);
+
+    const w = (win && win.innerWidth) || html.clientWidth || 0;
+    const h = (win && win.innerHeight) || html.clientHeight || 0;
+    let samples = 0;
+    if (w > 0 && h > 0 && typeof d.elementFromPoint === "function") {
+      for (let i = 0; i < SAMPLE_GRID; i++) {
+        for (let j = 0; j < SAMPLE_GRID; j++) {
+          let el = null;
+          try {
+            el = d.elementFromPoint(((i + 0.5) / SAMPLE_GRID) * w, ((j + 0.5) / SAMPLE_GRID) * h);
+          } catch {
+            el = null;
+          }
+          if (!el) continue;
+          if (MEDIA_TAGS.has(el.tagName)) el = el.parentElement;
+          let bg = null;
+          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            bg = opaqueBg(cur);
+            if (bg) break;
+          }
+          vote(lumOf(bg || canvas), 1);
+          samples++;
+        }
+      }
+    }
+    return {
+      dark: darkVotes > lightVotes,
+      decided: true,
+      reason: `sampled:${samples}:dark=${darkVotes}:light=${lightVotes}`,
+    };
   }
 
   function containsColorEmoji(text) {
@@ -327,8 +437,8 @@
     COUNTER_INVERTED_ANCESTOR_SELECTOR,
     SKIP_EMOJI_ANCESTOR_SELECTOR,
     FALLBACK_EMOJI_RE,
-    parseCssColor,
-    detectDarkSourceTheme,
+    detectPageTheme,
+    readDeclaredTheme,
     containsColorEmoji,
     splitEmojiSegments,
     shouldSkipEmojiParent,

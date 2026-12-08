@@ -381,7 +381,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     (async () => {
       const { darkSites = [] } = await chrome.storage.local.get("darkSites");
-      if (matcher.resolveSiteMode(darkSites, sender.tab.url) !== "dynamic") {
+      const siteMode = matcher.resolveSiteMode(darkSites, sender.tab.url);
+      if (siteMode !== "dynamic" && siteMode !== "light") {
         sendResponse({ ok: false, error: "Dynamic mode is not enabled for this tab." });
         return;
       }

@@ -212,6 +212,26 @@
     };
   }
 
+  // Björn Ottosson's OKLab -> linear sRGB matrices, then sRGB transfer function; out-of-gamut values clamp.
+  function oklabToSrgb(L, A, B) {
+    const l_ = L + 0.3963377774 * A + 0.2158037573 * B;
+    const m_ = L - 0.1055613458 * A - 0.0638541728 * B;
+    const s_ = L - 0.0894841775 * A - 1.291485548 * B;
+    const l = l_ * l_ * l_;
+    const m = m_ * m_ * m_;
+    const sc = s_ * s_ * s_;
+    const lin = [
+      4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * sc,
+      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * sc,
+      -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * sc,
+    ];
+    const enc = (c) => {
+      const v = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(Math.max(c, 0), 1 / 2.4) - 0.055;
+      return clamp(Math.round(v * 255), 0, 255);
+    };
+    return { r: enc(lin[0]), g: enc(lin[1]), b: enc(lin[2]) };
+  }
+
   function parseColor(raw) {
     if (typeof raw !== "string") return null;
     const s = raw.trim().toLowerCase();
@@ -271,6 +291,34 @@
       if (![r, g, b].every(Number.isFinite)) return null;
       const alphaRaw = slashParts.length > 1 ? slashParts[1] : channels[3];
       return { r, g, b, a: parseAlpha(alphaRaw) };
+    }
+
+    // oklab()/oklch(): Chromium also reports computed colors in these spaces when authored that way
+    const okMatch = s.match(/^ok(lab|lch)\(\s*([^)]+)\s*\)$/);
+    if (okMatch) {
+      const slashParts = okMatch[2].split("/");
+      const ch = slashParts[0].trim().split(/\s+/).filter(Boolean);
+      if (ch.length < 3 || ch.some((c) => c === "none" || c === "from")) return null;
+      const num = (str, pctScale) => {
+        const n = parseFloat(str);
+        if (!Number.isFinite(n)) return NaN;
+        return str.trim().endsWith("%") ? (n / 100) * pctScale : n;
+      };
+      const L = num(ch[0], 1);
+      let A;
+      let B;
+      if (okMatch[1] === "lab") {
+        A = num(ch[1], 0.4);
+        B = num(ch[2], 0.4);
+      } else {
+        const C = num(ch[1], 0.4);
+        const H = (parseHueDeg(ch[2]) * Math.PI) / 180;
+        A = C * Math.cos(H);
+        B = C * Math.sin(H);
+      }
+      if (![L, A, B].every(Number.isFinite)) return null;
+      const rgb = oklabToSrgb(L, A, B);
+      return { ...rgb, a: parseAlpha(slashParts[1]) };
     }
 
     const hslMatch = s.match(/^hsla?\(\s*([^)]+)\s*\)$/);
@@ -495,7 +543,7 @@
   // var(...) allows two levels of nested parentheses so fallbacks like var(--x, rgba(0,0,0,.5)) or
   // var(--a, var(--b, #fff)) are captured whole (alternation branches start with disjoint chars: no backtracking blow-up).
   const VALUE_TOKEN_RE =
-    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/g;
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|ok(?:lab|lch)\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/g;
 
   function transformVarFallback(varToken, role, targetTheme, opts) {
     const inner = varToken.slice(4, -1);
@@ -557,7 +605,7 @@
     // Accept pure color literal, CSS gradient, or shadow/border-like expression containing a literal color
     if (parseColor(trimmed)) return true;
     if (/gradient\(/i.test(trimmed)) return true;
-    if (/(?:#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\()/i.test(trimmed)) return true;
+    if (/(?:#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|ok(?:lab|lch)\()/i.test(trimmed)) return true;
     return false;
   }
 

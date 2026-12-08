@@ -188,6 +188,14 @@
     align-items: center;
     gap: 4px;
   }
+  .detect-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
   .mode-badge {
     display: inline-block;
     font-size: 11px;
@@ -370,6 +378,7 @@
             <select id="newMode" aria-label="Theme mode">
               <option value="dynamic">Dynamic</option>
               <option value="invert">Invert</option>
+              <option value="light">Light</option>
             </select>
           </div>
           <button type="submit" class="btn-primary">Add</button>

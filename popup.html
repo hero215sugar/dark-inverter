@@ -116,7 +116,7 @@
     color: #fff;
   }
   .mode-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-  .contrast-group { grid-template-columns: 1fr 1fr 1fr; }
+  .contrast-group, .theme-group { grid-template-columns: 1fr 1fr 1fr; }
 
   .rule-info {
     width: 100%;
@@ -168,9 +168,22 @@
     ></button>
   </div>
 
-  <div class="mode-group" role="group" aria-label="Theme engine mode">
-    <button id="modeDynamic" class="mode-btn" type="button" aria-pressed="true">Dynamic</button>
-    <button id="modeInvert" class="mode-btn" type="button" aria-pressed="false">Invert</button>
+  <div class="mode-group theme-group" role="group" aria-label="Theme engine mode">
+    <button id="modeDynamic" class="mode-btn" type="button" aria-pressed="true" title="Recolor the page's CSS to dark">Dynamic</button>
+    <button id="modeInvert" class="mode-btn" type="button" aria-pressed="false" title="Invert the page with a color filter">Invert</button>
+    <button id="modeLight" class="mode-btn" type="button" aria-pressed="false" title="Recolor a dark page to light">Light</button>
+  </div>
+
+  <div class="row">
+    <span class="sub-label" id="detectLabel">Skip if already dark</span>
+    <button
+      id="detect"
+      class="toggle sm on"
+      type="button"
+      role="switch"
+      aria-checked="true"
+      aria-labelledby="detectLabel"
+    ></button>
   </div>
 
   <span class="sub-label" id="contrastLabel">Contrast guard (Dynamic mode)</span>

@@ -34,6 +34,7 @@
   const MAX_INLINE_SCAN = 2000;
 
   function buildBaseDynamicCSS(targetTheme) {
+    if (targetTheme === "skip") return "";
     if (targetTheme === "light") {
       return [
         'html[data-dark-inverter-dynamic="light"] { background-color: #fafafa; color: #171717; color-scheme: light; }',
@@ -84,14 +85,20 @@
     return false;
   }
 
-  function createDynamicEngine({ doc, colorEngine, domProcessor, getComputedStyleFn, fetchCss }) {
+  function createDynamicEngine({ doc, win, colorEngine, domProcessor, getComputedStyleFn, fetchCss }) {
     const d = doc || document;
+    const w = win || (typeof window !== "undefined" ? window : null);
     const getCS = getComputedStyleFn || ((el) => getComputedStyle(el));
     const fetchExternalCss = fetchCss || (async () => ({ ok: false }));
 
     let active = false;
+    // "dark" | "light" | "skip" (page already has the wanted theme: leave it untouched)
     let targetTheme = "dark";
     let themeDetectedWithBody = false;
+    let preferTheme = "dark"; // site mode "dynamic" -> "dark", "light" -> "light"
+    let detectNative = true; // skip pages that already have preferTheme
+    let hintSelectors = [];
+    let lastDetection = null;
     let contrastLevel = "AAA"; // "off" | "AA" | "AAA"
     let sheetTextContrast = 7;
     let runId = 0;
@@ -150,8 +157,33 @@
       return false;
     }
 
+    /**
+     * Computed-style reader for theme detection that sees the page's ORIGINAL backgrounds:
+     * inline background colors this engine rewrote (or nudged for contrast) are reported with
+     * their saved original values so a light page is never misread as dark because of our own edits.
+     */
+    function detectionCS(el) {
+      const c = getCS(el);
+      const inline = savedInlineProps.get(el);
+      const savedInline = inline && inline.get("background-color");
+      const contrastSnap = savedContrastColors.get(el);
+      const savedContrast = contrastSnap && contrastSnap["background-color"];
+      const saved = savedInline || savedContrast;
+      if (!saved) return c;
+      return {
+        colorScheme: c.colorScheme,
+        backgroundColor: saved.hadVal ? saved.value : "rgba(0, 0, 0, 0)",
+      };
+    }
+
+    function resolveTarget(pageIsDark) {
+      if (preferTheme === "light") return detectNative && !pageIsDark ? "skip" : "light";
+      return detectNative && pageIsDark ? "skip" : "dark";
+    }
+
     function detectTargetTheme() {
-      if (!d.body) return "dark";
+      if (!detectNative) return preferTheme;
+      // Until <body> exists only declarative signals are available; stay provisional (themeDetectedWithBody=false)
       const htmlEl = d.documentElement;
       const prevPreload = htmlEl ? htmlEl.getAttribute("data-dark-inverter-preload") : null;
       const prevDyn = htmlEl ? htmlEl.getAttribute("data-dark-inverter-dynamic") : null;
@@ -166,20 +198,20 @@
       }
       for (const s of ownStyles) s.disabled = true;
       try {
-        const bodyStyle = getCS(d.body);
-        const textColors = [bodyStyle.color];
-        const contentEl = d.querySelector("main, article, #content, .mw-body, ytd-app");
-        if (contentEl && contentEl !== d.body) {
-          textColors.push(getCS(contentEl).color);
-        }
-        const isDarkSource = domProcessor.detectDarkSourceTheme({
-          bodyBg: bodyStyle.backgroundColor,
-          textColors,
+        const verdict = domProcessor.detectPageTheme({
+          doc: d,
+          win: w,
+          getCS: detectionCS,
+          parseColor: colorEngine.parseColor,
+          relativeLuminance: colorEngine.relativeLuminance,
+          hintSelectors,
         });
-        themeDetectedWithBody = true;
-        return isDarkSource ? "light" : "dark";
+        lastDetection = verdict;
+        if (!verdict.decided) return targetTheme === "skip" ? preferTheme : targetTheme;
+        if (d.body) themeDetectedWithBody = true;
+        return resolveTarget(verdict.dark);
       } catch {
-        return "dark";
+        return preferTheme;
       } finally {
         for (const s of ownStyles) s.disabled = false;
         if (htmlEl) {
@@ -304,6 +336,7 @@
     }
 
     async function processStylesheetsInRoot(root, myRunId, isShadow) {
+      if (targetTheme === "skip") return;
       const fallbackContainer = isShadow ? root : getHostContainer();
       if (!fallbackContainer) return;
 
@@ -452,7 +485,7 @@
     }
 
     function rewriteInlineStyles(root) {
-      if (!active || !root) return;
+      if (!active || !root || targetTheme === "skip") return;
       const targets = [];
       if (root.nodeType === 1 && root.hasAttribute("style")) targets.push(root);
       if (typeof root.querySelectorAll === "function") {
@@ -562,7 +595,7 @@
      * to prevent forced synchronous layout thrashing.
      */
     function runAutoContrast(root) {
-      if (!active || !isGuardOn() || !root) return;
+      if (!active || !isGuardOn() || !root || targetTheme === "skip") return;
 
       const candidates = [];
       if (root.nodeType === 1 && typeof root.matches === "function" && root.matches(CONTRAST_TARGET_SELECTOR)) {
@@ -663,9 +696,52 @@
       }
     }
 
-    async function enable({ contrastLevel: level = "AAA" } = {}) {
+    /** Removes every rewritten <style> (document and shadow roots) while keeping source bookkeeping. */
+    function removeTransformedStyles() {
+      for (const entry of processedSources.values()) {
+        if (entry && entry.styleEl) {
+          entry.styleEl.remove();
+          injectedShadowStyles.delete(entry.styleEl);
+          entry.styleEl = null;
+          entry.transformedCss = "";
+        }
+      }
+      for (const st of injectedShadowStyles) st.remove();
+      injectedShadowStyles.clear();
+    }
+
+    /** Applies theme preferences; returns true when they changed. */
+    function setThemePrefs({ theme, detect, hints } = {}) {
+      const nextPrefer = theme === "light" ? "light" : "dark";
+      const nextDetect = detect !== false;
+      const nextHints = Array.isArray(hints) ? hints.filter((h) => typeof h === "string" && h) : hintSelectors;
+      const changed =
+        nextPrefer !== preferTheme ||
+        nextDetect !== detectNative ||
+        nextHints.join("|") !== hintSelectors.join("|");
+      preferTheme = nextPrefer;
+      detectNative = nextDetect;
+      hintSelectors = nextHints;
+      return changed;
+    }
+
+    function applyTargetTheme(nextTheme) {
+      runId++;
+      targetTheme = nextTheme;
+      if (d.documentElement) {
+        d.documentElement.setAttribute("data-dark-inverter-dynamic", targetTheme);
+      }
+      ensureBaseStyle();
+      removeTransformedStyles();
+      invalidateProcessedSources();
+      restoreContrastFixes();
+      restoreInlineStyles();
+    }
+
+    async function enable({ contrastLevel: level = "AAA", theme, detect, hints } = {}) {
       const myRunId = ++runId;
       if (setContrastLevel(level)) invalidateProcessedSources();
+      setThemePrefs({ theme, detect, hints });
 
       if (!active) {
         targetTheme = detectTargetTheme();
@@ -676,6 +752,7 @@
         d.documentElement.setAttribute("data-dark-inverter-dynamic", targetTheme);
       }
       ensureBaseStyle();
+      if (targetTheme === "skip") return;
 
       await processStylesheetsInRoot(d, myRunId, false);
       if (myRunId !== runId || !active) return;
@@ -693,11 +770,22 @@
 
     async function refresh({
       contrastLevel: level = contrastLevel,
+      theme,
+      detect,
+      hints,
       redetectTheme = false,
       rescanStylesheets = true,
       roots = null,
     } = {}) {
       if (!active) return;
+      if ((theme !== undefined || detect !== undefined || hints !== undefined) &&
+          setThemePrefs({
+            theme: theme === undefined ? preferTheme : theme,
+            detect: detect === undefined ? detectNative : detect,
+            hints,
+          })) {
+        redetectTheme = true;
+      }
       const prevLevel = contrastLevel;
       if (setContrastLevel(level)) {
         // Stylesheet text targets changed (AA <-> AAA): regenerate rewritten sheets and inline colors
@@ -712,22 +800,15 @@
         roots = null;
       }
 
-      if (d.body && (redetectTheme || !themeDetectedWithBody)) {
+      if (redetectTheme || (d.body && !themeDetectedWithBody)) {
         const nextTheme = detectTargetTheme();
         if (nextTheme !== targetTheme) {
-          runId++;
-          targetTheme = nextTheme;
-          if (d.documentElement) {
-            d.documentElement.setAttribute("data-dark-inverter-dynamic", targetTheme);
-          }
-          ensureBaseStyle();
-          invalidateProcessedSources();
-          restoreContrastFixes();
-          restoreInlineStyles();
+          applyTargetTheme(nextTheme);
           rescanStylesheets = true;
           roots = null;
         }
       }
+      if (targetTheme === "skip") return;
 
       const myRunId = runId;
       if (rescanStylesheets) {
@@ -749,8 +830,21 @@
       }
     }
 
+    /**
+     * Cheap re-check used when the site toggles theme-related attributes: runs detection only and
+     * re-processes the page only when the verdict actually changed. Resolves to true on change.
+     */
+    async function redetect() {
+      if (!active) return false;
+      const nextTheme = detectTargetTheme();
+      if (nextTheme === targetTheme) return false;
+      applyTargetTheme(nextTheme);
+      await refresh({ rescanStylesheets: true });
+      return true;
+    }
+
     async function processShadowRoot(shadowRoot) {
-      if (!active || !shadowRoot) return;
+      if (!active || !shadowRoot || targetTheme === "skip") return;
       const myRunId = runId;
       await processStylesheetsInRoot(shadowRoot, myRunId, true);
       if (myRunId !== runId || !active) return;
@@ -764,6 +858,7 @@
       runId++;
       active = false;
       themeDetectedWithBody = false;
+      lastDetection = null;
       if (d.documentElement) {
         d.documentElement.removeAttribute("data-dark-inverter-dynamic");
       }
@@ -786,11 +881,13 @@
     return {
       enable,
       refresh,
+      redetect,
       processShadowRoot,
       runAutoContrast,
       restoreContrastFixes,
       disable,
       getTargetTheme: () => targetTheme,
+      getLastDetection: () => lastDetection,
       getContrastLevel: () => contrastLevel,
       isActive: () => active,
     };

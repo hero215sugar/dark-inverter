@@ -253,8 +253,19 @@
     return out;
   }
 
+  /**
+   * Site theme modes:
+   *   "dynamic" — recolor to dark (CSS engine)
+   *   "invert"  — filter-invert to dark
+   *   "light"   — recolor a dark page to light (CSS engine)
+   */
   function normalizeMode(mode) {
-    return mode === "invert" ? "invert" : "dynamic";
+    return mode === "invert" || mode === "light" ? mode : "dynamic";
+  }
+
+  /** `detect`: skip pages that already have the target theme (default on). */
+  function normalizeDetect(detect) {
+    return detect !== false;
   }
 
   /**
@@ -290,7 +301,7 @@
   function normalizeSiteEntry(entry) {
     if (typeof entry === "string") {
       const normalized = normalizePatternString(entry);
-      return normalized ? { pattern: normalized, tags: [], mode: "dynamic", excludes: [] } : null;
+      return normalized ? { pattern: normalized, tags: [], mode: "dynamic", detect: true, excludes: [] } : null;
     }
     if (entry && typeof entry === "object" && typeof entry.pattern === "string") {
       const normalized = normalizePatternString(entry.pattern);
@@ -299,6 +310,7 @@
         pattern: normalized,
         tags: normalizeTags(entry.tags),
         mode: normalizeMode(entry.mode),
+        detect: normalizeDetect(entry.detect),
         excludes: normalizeExcludes(entry.excludes),
       };
     }
@@ -314,7 +326,8 @@
       const existing = byPattern.get(normalized.pattern);
       if (existing) {
         existing.tags = normalizeTags([...existing.tags, ...normalized.tags]);
-        if (normalized.mode === "invert") existing.mode = "invert";
+        if (normalized.mode !== "dynamic") existing.mode = normalized.mode;
+        existing.detect = existing.detect && normalized.detect;
         existing.excludes = normalizeExcludes([...existing.excludes, ...normalized.excludes]);
       } else {
         byPattern.set(normalized.pattern, normalized);
@@ -503,7 +516,8 @@
     return findMatchingSites(rawSites, targetUrlStr).length > 0;
   }
 
-  function resolveSiteMode(rawSites, targetUrlStr) {
+  /** Most specific matching site entry (longest pattern without wildcards), or null. */
+  function resolveSiteEntry(rawSites, targetUrlStr) {
     const matched = findMatchingSites(rawSites, targetUrlStr);
     if (!matched.length) return null;
     let best = matched[0];
@@ -512,7 +526,26 @@
       const bestScore = best.pattern.replace(/\*/g, "").length;
       if (curScore > bestScore) best = matched[i];
     }
-    return best.mode;
+    return best;
+  }
+
+  function resolveSiteMode(rawSites, targetUrlStr) {
+    const best = resolveSiteEntry(rawSites, targetUrlStr);
+    return best ? best.mode : null;
+  }
+
+  /** { mode, detect } for the most specific matching site, or null. */
+  function resolveSiteSettings(rawSites, targetUrlStr) {
+    const best = resolveSiteEntry(rawSites, targetUrlStr);
+    return best ? { mode: best.mode, detect: best.detect } : null;
+  }
+
+  /** Sets `detect` on every site entry matching the URL (no-op when none match). */
+  function setSiteDetectForUrl(rawSites, targetUrlStr, detect) {
+    const normalized = normalizeSites(rawSites);
+    if (!isHttpUrl(targetUrlStr)) return normalized;
+    const matchedPatterns = new Set(findMatchingSites(normalized, targetUrlStr).map((s) => s.pattern));
+    return normalized.map((s) => (matchedPatterns.has(s.pattern) ? { ...s, detect: normalizeDetect(detect) } : s));
   }
 
   function toggleSiteForUrl(rawSites, targetUrlStr, defaultMode = "dynamic") {
@@ -524,7 +557,7 @@
       return normalized.filter((s) => !matchedPatterns.has(s.pattern));
     }
     const origin = new URL(targetUrlStr).origin;
-    return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode), excludes: [] }];
+    return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode), detect: true, excludes: [] }];
   }
 
   function setSiteModeForUrl(rawSites, targetUrlStr, mode) {
@@ -539,7 +572,7 @@
       );
     }
     const origin = new URL(targetUrlStr).origin;
-    return [...normalized, { pattern: origin, tags: [], mode: nextMode, excludes: [] }];
+    return [...normalized, { pattern: origin, tags: [], mode: nextMode, detect: true, excludes: [] }];
   }
 
   function toChromeMatchHost(host) {
@@ -628,6 +661,7 @@
     normalizePatternString,
     normalizeTags,
     normalizeMode,
+    normalizeDetect,
     resolveContrastLevel,
     normalizeExcludes,
     normalizeSiteEntry,
@@ -637,8 +671,10 @@
     findMatchingSites,
     isUrlMatched,
     resolveSiteMode,
+    resolveSiteSettings,
     toggleSiteForUrl,
     setSiteModeForUrl,
+    setSiteDetectForUrl,
     buildRegistrationPlan,
     toggleSubdomainWildcard,
   };

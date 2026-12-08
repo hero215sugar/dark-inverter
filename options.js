@@ -49,7 +49,9 @@
   }
 
   function formatModeLabel(mode) {
-    return mode === "invert" ? "Invert" : "Dynamic";
+    if (mode === "invert") return "Invert";
+    if (mode === "light") return "Light";
+    return "Dynamic";
   }
 
   function parseExcludes(raw) {
@@ -138,6 +140,7 @@
     for (const [val, label] of [
       ["dynamic", "Dynamic"],
       ["invert", "Invert"],
+      ["light", "Light"],
     ]) {
       const opt = document.createElement("option");
       opt.value = val;
@@ -166,6 +169,18 @@
     excludesWrap.appendChild(excludesInput);
     excludesRow.appendChild(excludesWrap);
     form.appendChild(excludesRow);
+
+    // Skip pages that already have the target theme (dark for Dynamic/Invert, light for Light)
+    const detectRow = document.createElement("label");
+    detectRow.className = "detect-row";
+    const detectInput = document.createElement("input");
+    detectInput.type = "checkbox";
+    detectInput.checked = site.detect !== false;
+    const detectText = document.createElement("span");
+    detectText.textContent = "Leave the page unchanged if it already has this theme";
+    detectRow.appendChild(detectInput);
+    detectRow.appendChild(detectText);
+    form.appendChild(detectRow);
 
     const errorEl = document.createElement("p");
     errorEl.className = "error-msg";
@@ -243,7 +258,13 @@
         return;
       }
 
-      const nextEntry = { pattern: parsed.normalized, tags: nextTags, mode: nextMode, excludes: nextExcludes };
+      const nextEntry = {
+        pattern: parsed.normalized,
+        tags: nextTags,
+        mode: nextMode,
+        detect: detectInput.checked,
+        excludes: nextExcludes,
+      };
       const idx = normalized.findIndex((s) => s.pattern === site.pattern);
       const updated =
         idx >= 0
@@ -285,6 +306,13 @@
     modeBadge.className = "mode-badge";
     modeBadge.textContent = formatModeLabel(site.mode);
     metaList.appendChild(modeBadge);
+    if (site.detect === false) {
+      const forceBadge = document.createElement("span");
+      forceBadge.className = "mode-badge";
+      forceBadge.textContent = "Always apply";
+      forceBadge.title = "Applied even when the page already has this theme";
+      metaList.appendChild(forceBadge);
+    }
 
     for (const tag of site.tags) {
       const chip = document.createElement("span");
@@ -544,7 +572,7 @@
       activeTagFilter = null;
     }
     await chrome.storage.local.set({
-      darkSites: [...normalized, { pattern: parsed.normalized, tags, mode, excludes }],
+      darkSites: [...normalized, { pattern: parsed.normalized, tags, mode, detect: true, excludes }],
     });
   });
 
