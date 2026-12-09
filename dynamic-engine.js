@@ -839,6 +839,7 @@
         for (const el of root.querySelectorAll("[style]")) targets.push(el);
       }
 
+      const brandShapes = new Map();
       let count = 0;
       for (const el of targets) {
         if (count >= MAX_INLINE_SCAN) break;
@@ -869,8 +870,13 @@
           // Never transform our own output twice (refreshes re-visit the same subtree; a twice-mapped
           // color can flip back, e.g. a white tint becoming dark again)
           if (saved && saved.written === val) continue;
+          const isSvgPaint = el.namespaceURI === SVG_NS && (prop === "fill" || prop === "stroke");
+          const keepBrand =
+            isSvgPaint &&
+            ((/url\(/i.test(val) && isOnBrandShape(el, brandShapes)) ||
+              isGlyphOnBrandShape(el, val, brandShapes));
           const opts = SVG_COLOR_ATTRS.includes(prop) ? colorEngine.paintOpts(cssOpts()) : cssOpts();
-          const next = colorEngine.transformValueColors(val, role, targetTheme, opts);
+          const next = keepBrand ? val : colorEngine.transformValueColors(val, role, targetTheme, opts);
           if (next !== val) {
             const priority =
               typeof el.style.getPropertyPriority === "function"
@@ -1001,30 +1007,30 @@
       return iconLike;
     }
 
-    /**
-     * A neutral glyph painted over a saturated shape of the same icon (YouTube's white play triangle on its red
-     * rectangle, a white check on a blue badge) contrasts with that shape, not with the page: it keeps its color
-     * in both themes. Only SVGs that hold a saturated fill pay for the (read-phase) geometry check.
-     */
-    function isGlyphOnBrandShape(el, value, cache) {
-      const c = colorEngine.parseColor(value);
-      if (!c || colorEngine.isSaturatedColor(c)) return false; // saturated paint already keeps its color
+    /** Collects saturated brand shapes inside one <svg> (attribute or inline fill). */
+    function getBrandShapes(owner, cache) {
+      let shapes = cache.get(owner);
+      if (shapes) return shapes;
+      shapes = [];
+      try {
+        for (const s of owner.querySelectorAll('[fill], [style*="fill"]')) {
+          const raw = s.getAttribute("fill") || (s.style && s.style.fill) || "";
+          const sc = colorEngine.parseColor(raw);
+          if (sc && sc.a >= 0.9 && colorEngine.isSaturatedColor(sc)) shapes.push(s);
+          if (shapes.length >= 8) break;
+        }
+      } catch {
+        // Keep empty
+      }
+      cache.set(owner, shapes);
+      return shapes;
+    }
+
+    /** True when el is painted over a saturated brand shape of the same <svg> (document order + bbox). */
+    function isOnBrandShape(el, cache) {
       const owner = typeof el.closest === "function" ? el.closest("svg") : null;
       if (!owner) return false;
-      let shapes = cache.get(owner);
-      if (!shapes) {
-        shapes = [];
-        try {
-          for (const s of owner.querySelectorAll("[fill]")) {
-            const sc = colorEngine.parseColor(s.getAttribute("fill"));
-            if (sc && sc.a >= 0.9 && colorEngine.isSaturatedColor(sc)) shapes.push(s);
-            if (shapes.length >= 8) break;
-          }
-        } catch {
-          // Keep empty
-        }
-        cache.set(owner, shapes);
-      }
+      const shapes = getBrandShapes(owner, cache);
       if (shapes.length === 0) return false;
       let r;
       try {
@@ -1038,9 +1044,100 @@
         // Painted underneath: the shape comes first in document order (4 = DOCUMENT_POSITION_FOLLOWING)
         if (!(s.compareDocumentPosition(el) & 4)) continue;
         const b = s.getBoundingClientRect();
+        if (!b || b.width <= 0 || b.height <= 0) continue;
         if (r.left >= b.left - 1 && r.right <= b.right + 1 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1) return true;
       }
       return false;
+    }
+
+    /**
+     * A neutral glyph painted over a saturated shape of the same icon (YouTube's white play triangle on its red
+     * rectangle, a white check on a blue badge) contrasts with that shape, not with the page: it keeps its color
+     * in both themes. Only SVGs that hold a saturated fill pay for the (read-phase) geometry check.
+     */
+    function isGlyphOnBrandShape(el, value, cache) {
+      const c = colorEngine.parseColor(value);
+      if (!c || colorEngine.isSaturatedColor(c)) return false; // saturated paint already keeps its color
+      return isOnBrandShape(el, cache);
+    }
+
+    function extractSvgUrlRef(val) {
+      if (!val) return null;
+      const m = /url\(\s*["']?#([^)"'\s]+)["']?\s*\)/i.exec(val);
+      return m ? m[1] : null;
+    }
+
+    /** Gradient IDs in owner whose shapes sit solely on a saturated brand shape (including href inheritance). */
+    function getBrandGradientIds(owner, brandShapes, gradCache) {
+      let ids = gradCache.get(owner);
+      if (ids) return ids;
+      ids = new Set();
+      if (getBrandShapes(owner, brandShapes).length === 0) {
+        gradCache.set(owner, ids);
+        return ids;
+      }
+      try {
+        const grads = owner.querySelectorAll("linearGradient[id], radialGradient[id]");
+        if (grads.length === 0) {
+          gradCache.set(owner, ids);
+          return ids;
+        }
+        const parentOf = new Map();
+        for (const g of grads) {
+          const href =
+            g.getAttribute("href") ||
+            (typeof g.getAttributeNS === "function" ? g.getAttributeNS("http://www.w3.org/1999/xlink", "href") : "") ||
+            g.getAttribute("xlink:href") ||
+            "";
+          if (href && href[0] === "#") parentOf.set(g.id, href.slice(1));
+        }
+        const usedOnBrand = new Set();
+        const usedOutsideBrand = new Set();
+        for (const shape of owner.querySelectorAll('[fill*="url("], [stroke*="url("], [style*="url("]')) {
+          const onBrand = isOnBrandShape(shape, brandShapes);
+          const refs = [
+            shape.getAttribute("fill"),
+            shape.getAttribute("stroke"),
+            shape.style && shape.style.fill,
+            shape.style && shape.style.stroke,
+          ];
+          for (const raw of refs) {
+            const id = extractSvgUrlRef(raw);
+            if (!id) continue;
+            if (onBrand) usedOnBrand.add(id);
+            else usedOutsideBrand.add(id);
+          }
+        }
+        for (let step = 0; step < 8; step++) {
+          let grew = false;
+          for (const id of Array.from(usedOnBrand)) {
+            const p = parentOf.get(id);
+            if (p && !usedOnBrand.has(p)) { usedOnBrand.add(p); grew = true; }
+          }
+          for (const id of Array.from(usedOutsideBrand)) {
+            const p = parentOf.get(id);
+            if (p && !usedOutsideBrand.has(p)) { usedOutsideBrand.add(p); grew = true; }
+          }
+          if (!grew) break;
+        }
+        for (const id of usedOnBrand) {
+          if (!usedOutsideBrand.has(id)) ids.add(id);
+        }
+      } catch {
+        // Keep empty
+      }
+      gradCache.set(owner, ids);
+      return ids;
+    }
+
+    /** Neutral stops in a gradient painted over a saturated brand shape (Snoo's white face / dark mouth) stay authored. */
+    function isStopOnBrandGradient(el, value, brandShapes, gradCache) {
+      if (!el.tagName || el.tagName.toLowerCase() !== "stop") return false;
+      const c = colorEngine.parseColor(value);
+      if (!c || colorEngine.isSaturatedColor(c)) return false;
+      const grad = typeof el.closest === "function" ? el.closest("linearGradient[id], radialGradient[id]") : null;
+      const owner = grad && typeof grad.closest === "function" ? grad.closest("svg") : null;
+      return Boolean(owner && getBrandGradientIds(owner, brandShapes, gradCache).has(grad.id));
     }
 
     /** The document gets the SVG rules from the base style; shadow roots need their own copy. */
@@ -1111,6 +1208,7 @@
 
       const sizeCache = new Map();
       const brandShapes = new Map();
+      const brandGrads = new Map();
       const writes = [];
       const paint = colorEngine.paintOpts(cssOpts());
       for (const el of targets) {
@@ -1131,7 +1229,8 @@
           const lower = value.toLowerCase();
           let next = null;
           if (value && !SVG_SKIP_VALUES.has(lower) && !lower.startsWith("url(") && !lower.startsWith("var(") &&
-              !((attr === "fill" || attr === "stroke") && isGlyphOnBrandShape(el, value, brandShapes))) {
+              !((attr === "fill" || attr === "stroke") && isGlyphOnBrandShape(el, value, brandShapes)) &&
+              !(attr === "stop-color" && isStopOnBrandGradient(el, value, brandShapes, brandGrads))) {
             // Saturated colors take the "ring" (3:1) role in every paint attribute and SVG size (see
             // isSaturatedColor in color-engine.js): logo gradients' stop-colors and artwork keep their colors too
             const role = svgRoleFor(attr, isIconLikeSvg(el, sizeCache));
