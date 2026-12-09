@@ -371,7 +371,56 @@
       return { ...rgb, a: parseAlpha(alphaRaw) };
     }
 
+    if (BROWSER_COLOR_RE.test(s)) return parseColorWithBrowser(s);
+
     return null;
+  }
+
+  // lab() / lch() / hwb() / color() / color-mix(): Chromium also *computes* colors into some of these
+  // spaces, which left them unparsed and skipped by the contrast guard. The browser converts them: a
+  // 1x1 canvas fill read back as sRGB (gamut-clamped). Cached; returns null outside a browser (Node).
+  const BROWSER_COLOR_RE = /^(?:lab|lch|hwb|color|color-mix)\(/;
+  const BROWSER_COLOR_CACHE_MAX = 512;
+  const browserColorCache = new Map();
+  let colorProbe; // undefined: not tried yet; null: unavailable
+
+  function getColorProbe() {
+    if (colorProbe !== undefined) return colorProbe;
+    colorProbe = null;
+    try {
+      if (typeof OffscreenCanvas === "function") {
+        colorProbe = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true }) || null;
+      }
+    } catch {
+      colorProbe = null;
+    }
+    return colorProbe;
+  }
+
+  function parseColorWithBrowser(s) {
+    if (browserColorCache.has(s)) return browserColorCache.get(s);
+    let result = null;
+    // var() / currentColor cannot be resolved without an element; light-dark() needs a color-scheme
+    if (!/var\(|currentcolor|light-dark\(/.test(s)) {
+      const ctx = getColorProbe();
+      const supported =
+        typeof CSS === "undefined" || typeof CSS.supports !== "function" || CSS.supports("color", s);
+      if (ctx && supported) {
+        try {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = "#000";
+          ctx.fillStyle = s; // an unparseable value is ignored by the canvas
+          ctx.fillRect(0, 0, 1, 1);
+          const d = ctx.getImageData(0, 0, 1, 1).data;
+          result = { r: d[0], g: d[1], b: d[2], a: Math.round((d[3] / 255) * 1000) / 1000 };
+        } catch {
+          result = null;
+        }
+      }
+    }
+    if (browserColorCache.size >= BROWSER_COLOR_CACHE_MAX) browserColorCache.clear();
+    browserColorCache.set(s, result);
+    return result;
   }
 
   function toHex2(n) {
@@ -639,7 +688,7 @@
   // var(...) allows two levels of nested parentheses so fallbacks like var(--x, rgba(0,0,0,.5)) or
   // var(--a, var(--b, #fff)) are captured whole (alternation branches start with disjoint chars: no backtracking blow-up).
   const VALUE_TOKEN_RE =
-    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|ok(?:lab|lch)\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/gi;
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|ok(?:lab|lch)\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])(?:lab|lch|hwb|color)\(\s*[^()]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/gi;
 
   function transformVarFallback(varToken, role, targetTheme, opts) {
     const inner = varToken.slice(4, -1);
@@ -721,7 +770,7 @@
     // Accept pure color literal, CSS gradient, or shadow/border-like expression containing a literal color
     if (parseColor(trimmed)) return true;
     if (/gradient\(/i.test(trimmed)) return true;
-    if (/(?:#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|ok(?:lab|lch)\()/i.test(trimmed)) return true;
+    if (/(?:#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|ok(?:lab|lch)\(|(?<![\w-])(?:lab|lch|hwb|color)\()/i.test(trimmed)) return true;
     return false;
   }
 

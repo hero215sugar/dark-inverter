@@ -170,6 +170,8 @@ function isPrivateOrLoopbackHost(hostname) {
     h.endsWith(".localhost") ||
     h.endsWith(".local") ||
     h.endsWith(".internal") ||
+    // Home-router / intranet suffixes that are not public TLDs (RFC 8375 home.arpa, common LAN defaults)
+    /\.(?:lan|home\.arpa|localdomain|intranet|corp|home|private)$/.test(h) ||
     h === "0.0.0.0" ||
     h === "::1" ||
     h === "::"
@@ -629,7 +631,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
     const selector = typeof msg.selector === "string" ? msg.selector.trim() : "";
-    if (!selector || selector.length > 512) {
+    if (!matcher.isValidOverrideSelector(selector)) {
       sendResponse({ ok: false, error: "Invalid selector." });
       return false;
     }

@@ -77,6 +77,12 @@
   }
   .pref-title { font-weight: 500; font-size: 13.5px; }
   .pref-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .backup-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+  .backup-status { margin: 6px 0 0; font-size: 12px; }
+  .backup-status.error { color: var(--danger); }
+  @media (max-width: 520px) {
+    .pref-card.backup { flex-direction: column; align-items: stretch; }
+  }
 
   .add-form {
     background: var(--card);
@@ -380,6 +386,19 @@
     <button type="button" id="smartIconsToggle" class="toggle on" role="switch" aria-checked="true" aria-labelledby="smartIconsLabel"></button>
   </div>
 
+  <div class="pref-card backup">
+    <div>
+      <div class="pref-title" id="backupLabel">Backup &amp; share</div>
+      <div class="pref-desc">Save your sites and element overrides to a file, or add the ones from a file. Importing only adds entries you don't have yet and never changes existing ones. Contrast and icon preferences are not included.</div>
+      <p id="backupStatus" class="backup-status" role="status" aria-live="polite" hidden></p>
+    </div>
+    <div class="backup-actions" role="group" aria-labelledby="backupLabel">
+      <button type="button" id="exportBtn" class="btn-secondary">Export…</button>
+      <button type="button" id="importBtn" class="btn-secondary">Import…</button>
+      <input type="file" id="importFile" accept=".json,application/json" hidden>
+    </div>
+  </div>
+
   <div class="columns">
     <section>
       <h2>Saved Sites</h2>
@@ -455,7 +474,7 @@
             <input
               id="ovSelector"
               type="text"
-              placeholder="CSS selector (e.g. .banner, #hero)"
+              placeholder="CSS selector (e.g. .banner, #hero, my-app >>> .logo)"
               aria-label="Override CSS selector"
             >
           </div>

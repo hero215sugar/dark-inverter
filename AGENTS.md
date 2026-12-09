@@ -84,7 +84,7 @@ There is no build, lint, or test command.
 
 ### Storage (`chrome.storage.local`)
 - **`darkSites`**: array of `{ pattern, tags, mode, detect, contrast, excludes }`. `mode`: `"dynamic" | "invert" | "light"`; `detect`: boolean, default `true`; `contrast`: `null` (inherit) or `"off" | "AA" | "AAA" | number` 3..18. Always pass through `site-matcher.js` normalizers.
-- **`overrides`**: `{ [origin]: [{ selector, tag, action, enabled }] }`, from the element picker (`picked` message; `action`: `"invert" | "keep" | "contrast"`) or Options.
+- **`overrides`**: `{ [origin]: [{ selector, tag, action, enabled }] }` (`selector` may cross shadow roots as `host >>> inner`, see `site-matcher.js` `splitDeepSelector`; Options can export/import sites + overrides as JSON via `buildSettingsExport` / `parseSettingsImport` / `mergeSettingsImport`, add-only), from the element picker (`picked` message; `action`: `"invert" | "keep" | "contrast"`) or Options.
 - **`contrastLevel`**: `"off" | "AA" | "AAA" | number` (legacy `autoContrast: false` migrates to `"off"`; default `"AAA"`).
 - **`smartIcons`**: boolean, default `true`.
 
@@ -102,7 +102,7 @@ There is no build, lint, or test command.
 - **`fetch-css` / `fetch-image` proxies in `background.js`**:
   - Require `sender.frameId === 0` and validate `sender.url` origin against `sender.tab.url` on saved Dynamic/Light-mode sites.
   - Refuse every redirect (`fetchWithoutRedirects`): `redirect: "manual"` yields an opaque `opaqueredirect` with no readable `Location`, so a hop can never be vetted before it is sent, and `follow` would send it first (blind SSRF).
-  - Block loopback, private, link-local, multicast, and reserved IPv4/IPv6 ranges, trailing-dot hosts (`localhost.`), `.local`/`.internal`, and single-label intranet hostnames.
+  - Block loopback, private, link-local, multicast, and reserved IPv4/IPv6 ranges, trailing-dot hosts (`localhost.`), `.local`/`.internal`, LAN suffixes (`.lan`, `.home.arpa`, `.localdomain`, `.intranet`, `.corp`, `.home`, `.private`), and single-label intranet hostnames.
   - Never serve or cache private/loopback CSS across public tabs (`cssCache` checks `finalUrl` and skips private hosts).
   - Use `credentials: "omit"`, strict MIME checks, streamed byte caps, and cancel response bodies on early returns.
 - **Pattern validation**: iterative glob, no regex backtracking; rejects `sub.*.com` and invalid IPv4 octets; supports bracketed IPv6 hosts.

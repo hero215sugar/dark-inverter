@@ -22,6 +22,24 @@
   const scheduleTimeout = setTimeout;
   const defer = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => Promise.resolve().then(fn);
 
+  // Lets the content script tell "hook installed, page quiet" from "no hook", so it can slow its
+  // fallback stylesheet poll. Answers synchronously and carries no data.
+  try {
+    doc.addEventListener(
+      "dark-inverter:ping",
+      () => {
+        try {
+          dispatch.call(doc, new EventCtor("dark-inverter:pong"));
+        } catch {
+          // Ignore
+        }
+      },
+      true
+    );
+  } catch {
+    // Ignore
+  }
+
   let sheetsQueued = false;
   function notifySheets() {
     if (sheetsQueued) return;

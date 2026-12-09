@@ -99,8 +99,14 @@
   const PAGE_SHEETS_EVENT = "dark-inverter:sheets";
   const PAGE_SHADOW_EVENT = "dark-inverter:shadow";
   const SHEET_POLL_MS = 1500;
+  // With page-hook.js confirmed, the poll only backs up what it cannot see (direct rule.style edits),
+  // so it runs far less often: it re-hashes every adopted sheet in every tracked shadow root.
+  const SHEET_POLL_HOOKED_MS = 10000;
+  const PAGE_HOOK_PING_EVENT = "dark-inverter:ping";
+  const PAGE_HOOK_PONG_EVENT = "dark-inverter:pong";
   let sheetCheckTimer = null;
   let sheetPollTimer = null;
+  let pageHookConfirmed = false;
   const dynamicEngine =
     colorEngine && dynamicApi
       ? dynamicApi.createDynamicEngine({
@@ -410,14 +416,94 @@
     }
   }
 
-  function clearOverrides() {
+  // Overrides picked inside web components are saved as "host >>> inner" (see site-matcher.js
+  // splitDeepSelector). Page-level CSS cannot reach into a shadow root, so every root holding an
+  // overridden element gets its own copy of the override rules.
+  const overrideShadowRoots = new Map(); // ShadowRoot -> <style>
+
+  /** Elements matched by an override selector, crossing open and closed shadow roots at each ">>>". */
+  function queryOverrideTargets(selector) {
+    const parts = matcher.splitDeepSelector ? matcher.splitDeepSelector(selector) : [selector];
+    if (!parts) return [];
+    let scopes = [document];
+    for (let i = 0; i < parts.length; i++) {
+      const found = [];
+      for (const scope of scopes) {
+        // Invalid selector: throws, caught by callers
+        for (const el of scope.querySelectorAll(parts[i])) {
+          if (i === parts.length - 1) {
+            found.push(el);
+          } else {
+            const sr = getShadowRoot(el);
+            if (sr) found.push(sr);
+          }
+        }
+      }
+      scopes = found;
+      if (!scopes.length) break;
+    }
+    return scopes;
+  }
+
+  function buildShadowOverrideCss() {
+    // Inside a shadow root the <html> mode attributes are out of reach, so rules are per mode and the
+    // sheet only exists while that mode runs.
+    if (currentMode === "dynamic") {
+      return '[data-dark-inverter-override="invert"] { filter: invert(1) hue-rotate(180deg) !important; }';
+    }
+    return [
+      '[data-dark-inverter-override="invert"] { filter: invert(100%) hue-rotate(180deg) !important; }',
+      '[data-dark-inverter-override="none"] { filter: none !important; }',
+      '[data-dark-inverter-override="contrast"] { filter: contrast(1.35) !important; }',
+    ].join("\n");
+  }
+
+  function ensureShadowOverrideStyle(sr, css) {
+    let style = overrideShadowRoots.get(sr);
+    if (!style) {
+      style = document.createElement("style");
+      style.setAttribute("data-dark-inverter-override-style", "1");
+      overrideShadowRoots.set(sr, style);
+    }
+    if (style.textContent !== css) style.textContent = css;
+    if (!style.isConnected || style.parentNode !== sr) sr.appendChild(style);
+  }
+
+  /** Removes every override mark; keepShadowStyles leaves the per-root sheets for applyOverrides to reuse. */
+  function clearOverrides(keepShadowStyles) {
     document.querySelectorAll("[data-dark-inverter-override]").forEach((el) => {
       el.removeAttribute("data-dark-inverter-override");
     });
+    for (const [sr, style] of overrideShadowRoots) {
+      try {
+        sr.querySelectorAll("[data-dark-inverter-override]").forEach((el) => {
+          el.removeAttribute("data-dark-inverter-override");
+        });
+      } catch {
+        // Ignore detached roots
+      }
+      if (!keepShadowStyles) style.remove();
+    }
+    if (!keepShadowStyles) overrideShadowRoots.clear();
   }
 
   function applyOverrides() {
-    clearOverrides();
+    // applyOverrides runs on mutations: re-adding the shadow-root sheets each time would itself mutate
+    // those roots, so they are kept and only the ones no longer needed are pruned at the end.
+    clearOverrides(true);
+    const usedRoots = new Set();
+    try {
+      applyOverrideMarks(usedRoots);
+    } finally {
+      for (const [sr, style] of overrideShadowRoots) {
+        if (usedRoots.has(sr)) continue;
+        style.remove();
+        overrideShadowRoots.delete(sr);
+      }
+    }
+  }
+
+  function applyOverrideMarks(usedRoots) {
     if (currentMode === "off" || !Array.isArray(currentOverrides) || currentOverrides.length === 0) {
       return;
     }
@@ -428,11 +514,17 @@
       return;
     }
     if (currentMode === "dynamic") ensureOverrideStyle();
+    const shadowCss = buildShadowOverrideCss();
     for (const o of currentOverrides) {
       if (!o || !o.enabled || typeof o.selector !== "string") continue;
       const action = o.action === "keep" || o.action === "contrast" ? o.action : "invert";
       try {
-        document.querySelectorAll(o.selector).forEach((el) => {
+        queryOverrideTargets(o.selector).forEach((el) => {
+          const root = el.getRootNode();
+          if (root !== document && root && root.host) {
+            ensureShadowOverrideStyle(root, shadowCss);
+            usedRoots.add(root);
+          }
           if (currentMode === "dynamic") {
             // Dynamic mode: "invert" filter-inverts, "keep" ("none") leaves untouched, "contrast" boosts text clarity
             const attrVal = action === "keep" ? "none" : action;
@@ -785,12 +877,34 @@
     scheduleDynamicRefresh();
   }
 
+  function pingPageHook() {
+    if (pageHookConfirmed) return;
+    try {
+      document.dispatchEvent(new Event(PAGE_HOOK_PING_EVENT));
+    } catch {
+      // Ignore
+    }
+  }
+
+  function onPageHookPong() {
+    if (pageHookConfirmed) return;
+    pageHookConfirmed = true;
+    if (sheetPollTimer) {
+      // Restart at the slow rate
+      clearInterval(sheetPollTimer);
+      sheetPollTimer = null;
+      startSheetPolling();
+    }
+  }
+
   function startSheetPolling() {
     if (sheetPollTimer) return;
+    pingPageHook(); // the hook answers synchronously when it is installed
     sheetPollTimer = setInterval(() => {
       if (document.visibilityState === "hidden") return;
+      pingPageHook(); // it may be injected after this script (no guaranteed order at document_start)
       scheduleSheetCheck(0);
-    }, SHEET_POLL_MS);
+    }, pageHookConfirmed ? SHEET_POLL_HOOKED_MS : SHEET_POLL_MS);
   }
 
   function isEngineNode(node) {
@@ -1153,6 +1267,7 @@
   function onTakeoverRequest() {
     if (isExtensionContextAlive()) return;
     document.removeEventListener(TAKEOVER_EVENT, onTakeoverRequest);
+    document.removeEventListener(PAGE_HOOK_PONG_EVENT, onPageHookPong, true);
     window.removeEventListener("popstate", onPossibleUrlChange);
     window.removeEventListener("hashchange", onPossibleUrlChange);
     syncSeq++; // drop any in-flight syncFromStorage result
@@ -1165,6 +1280,7 @@
     window.__darkInverterContentLoaded = false;
   }
   document.addEventListener(TAKEOVER_EVENT, onTakeoverRequest);
+  document.addEventListener(PAGE_HOOK_PONG_EVENT, onPageHookPong, true);
 
   if (document.readyState === "loading") {
     document.addEventListener(
@@ -1228,7 +1344,7 @@
         if (!o || !o.enabled || typeof o.selector !== "string") continue;
         activeRules++;
         try {
-          document.querySelectorAll(o.selector).forEach((el) => matched.add(el));
+          queryOverrideTargets(o.selector).forEach((el) => matched.add(el));
         } catch {
           // Ignore invalid selector
         }
@@ -1333,7 +1449,7 @@
 
   function diagFindAll(selector) {
     try {
-      return Array.from(document.querySelectorAll(selector));
+      return queryOverrideTargets(selector);
     } catch {
       return null;
     }
