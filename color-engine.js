@@ -371,7 +371,56 @@
       return { ...rgb, a: parseAlpha(alphaRaw) };
     }
 
+    if (BROWSER_COLOR_RE.test(s)) return parseColorWithBrowser(s);
+
     return null;
+  }
+
+  // lab() / lch() / hwb() / color() / color-mix(): Chromium also *computes* colors into some of these
+  // spaces, which left them unparsed and skipped by the contrast guard. The browser converts them: a
+  // 1x1 canvas fill read back as sRGB (gamut-clamped). Cached; returns null outside a browser (Node).
+  const BROWSER_COLOR_RE = /^(?:lab|lch|hwb|color|color-mix)\(/;
+  const BROWSER_COLOR_CACHE_MAX = 512;
+  const browserColorCache = new Map();
+  let colorProbe; // undefined: not tried yet; null: unavailable
+
+  function getColorProbe() {
+    if (colorProbe !== undefined) return colorProbe;
+    colorProbe = null;
+    try {
+      if (typeof OffscreenCanvas === "function") {
+        colorProbe = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true }) || null;
+      }
+    } catch {
+      colorProbe = null;
+    }
+    return colorProbe;
+  }
+
+  function parseColorWithBrowser(s) {
+    if (browserColorCache.has(s)) return browserColorCache.get(s);
+    let result = null;
+    // var() / currentColor cannot be resolved without an element; light-dark() needs a color-scheme
+    if (!/var\(|currentcolor|light-dark\(/.test(s)) {
+      const ctx = getColorProbe();
+      const supported =
+        typeof CSS === "undefined" || typeof CSS.supports !== "function" || CSS.supports("color", s);
+      if (ctx && supported) {
+        try {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = "#000";
+          ctx.fillStyle = s; // an unparseable value is ignored by the canvas
+          ctx.fillRect(0, 0, 1, 1);
+          const d = ctx.getImageData(0, 0, 1, 1).data;
+          result = { r: d[0], g: d[1], b: d[2], a: Math.round((d[3] / 255) * 1000) / 1000 };
+        } catch {
+          result = null;
+        }
+      }
+    }
+    if (browserColorCache.size >= BROWSER_COLOR_CACHE_MAX) browserColorCache.clear();
+    browserColorCache.set(s, result);
+    return result;
   }
 
   function toHex2(n) {
@@ -639,7 +688,7 @@
   // var(...) allows two levels of nested parentheses so fallbacks like var(--x, rgba(0,0,0,.5)) or
   // var(--a, var(--b, #fff)) are captured whole (alternation branches start with disjoint chars: no backtracking blow-up).
   const VALUE_TOKEN_RE =
-    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|ok(?:lab|lch)\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/gi;
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|#[0-9a-fA-F]{3,8}(?![0-9a-fA-F_-])|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\)|ok(?:lab|lch)\(\s*[^)]+\)|(?<![a-zA-Z0-9_-])(?:lab|lch|hwb|color)\(\s*[^()]+\)|(?<![a-zA-Z0-9_-])[a-zA-Z]{3,20}(?![a-zA-Z0-9_-])/gi;
 
   function transformVarFallback(varToken, role, targetTheme, opts) {
     const inner = varToken.slice(4, -1);
@@ -721,19 +770,23 @@
     // Accept pure color literal, CSS gradient, or shadow/border-like expression containing a literal color
     if (parseColor(trimmed)) return true;
     if (/gradient\(/i.test(trimmed)) return true;
-    if (/(?:#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|ok(?:lab|lch)\()/i.test(trimmed)) return true;
+    if (/(?:#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|ok(?:lab|lch)\(|(?<![\w-])(?:lab|lch|hwb|color)\()/i.test(trimmed)) return true;
     return false;
   }
 
   // Role implied by a custom property's name alone: a role, null (never transform), or undefined (the name
   // gives no hint, so the role is guessed from the color's lightness).
   const NAME_ROLE_PATTERNS = [
-    ["bg", /bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|raised|layer/g],
+    // daisyUI: "--color-base-100" is its surface scale and "--color-*-content" the text drawn on a color
+    ["bg", /bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|raised|layer|(?<=colou?r[-_])base[-_]?\d+/g],
     ["border", /border|divider|outline|stroke|ring|separator|shadow|hairline|line/g],
-    ["text", /text|fg|foreground|ink|link|heading|title|label|icon|placeholder/g],
+    ["text", /text|fg|foreground|ink|link|heading|title|label|icon|placeholder|(?<=colou?r[-_][\w-]*)content/g],
   ];
   // Generic words and modifiers: they say "a color" but not which part ("--bg-muted" is still a background)
   const WEAK_TEXT_NAME_RE = /color|accent|muted|subtle|disabled|action/;
+  // Name ends in a hue or neutral, optionally with a shade step: "-gray-950", "-white", "-blue3", "-slate-a5"
+  const PALETTE_NAME_RE =
+    /[-_](?:white|black|gr[ae]y|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|brown|magenta|mauve|sage|olive|sand|tomato|crimson|plum|iris|jade|grass|mint)(?:[-_]?a?\d{1,4})?$/;
   // Material's "--md-sys-color-on-surface" / "--on-background": a color drawn ON that surface, i.e. a
   // foreground. "on-hover" / "on-focus" are states, not surfaces.
   const ON_SURFACE_RE = /[-_]on[-_](?!(?:hover|focus|active|press|click|select|check|open|disabled)(?![a-z]))/;
@@ -765,6 +818,10 @@
       }
     }
     if (role) return role;
+    // A palette step ("--color-gray-950", "--color-white", "--gray-a5") is used for text and backgrounds
+    // alike (Tailwind v4's bg-gray-950 and text-gray-950 read the same variable), so the generic word
+    // "color" must not make it text: treating it as a palette gives it per-role variants instead.
+    if (!on && PALETTE_NAME_RE.test(name)) return undefined;
     if (on || WEAK_TEXT_NAME_RE.test(name)) return "text";
     return undefined;
   }

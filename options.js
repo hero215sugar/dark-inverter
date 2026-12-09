@@ -20,6 +20,10 @@
   const ovActionSelect = document.getElementById("ovAction");
   const ovErrorEl = document.getElementById("ovError");
   const overrideListEl = document.getElementById("overrideList");
+  const exportBtn = document.getElementById("exportBtn");
+  const importBtn = document.getElementById("importBtn");
+  const importFileInput = document.getElementById("importFile");
+  const backupStatusEl = document.getElementById("backupStatus");
 
   let activeTagFilter = null;
   let editingPattern = null;
@@ -619,13 +623,7 @@
             done = true;
             const nextSel = input.value.trim();
             if (saveChange && nextSel && nextSel.length <= 512 && nextSel !== item.selector) {
-              let validSelector = true;
-              try {
-                document.createDocumentFragment().querySelector(nextSel);
-              } catch {
-                validSelector = false;
-              }
-              if (validSelector) {
+              if (matcher.isValidOverrideSelector(nextSel)) {
                 const { overrides: fresh = {} } = await chrome.storage.local.get("overrides");
                 if (fresh && !Array.isArray(fresh) && Array.isArray(fresh[origin])) {
                   const target = fresh[origin].find((o) => o && o.selector === item.selector);
@@ -776,10 +774,8 @@
       ovSelectorInput.focus();
       return;
     }
-    try {
-      document.createDocumentFragment().querySelector(selector);
-    } catch {
-      showError(ovErrorEl, "Invalid CSS selector syntax.");
+    if (!matcher.isValidOverrideSelector(selector)) {
+      showError(ovErrorEl, "Invalid CSS selector syntax. Join shadow-DOM parts with \" >>> \".");
       ovSelectorInput.focus();
       return;
     }
@@ -819,6 +815,75 @@
   });
 
   clearAllBtn.addEventListener("blur", resetClearAllArm);
+
+  // ---- Backup & share ------------------------------------------------------------------------------
+  function showBackupStatus(msg, isError) {
+    backupStatusEl.textContent = msg || "";
+    backupStatusEl.classList.toggle("error", Boolean(isError));
+    backupStatusEl.hidden = !msg;
+  }
+
+  function plural(n, word) {
+    return `${n} ${word}${n === 1 ? "" : "s"}`;
+  }
+
+  exportBtn.addEventListener("click", async () => {
+    try {
+      const { darkSites = [], overrides = {} } = await chrome.storage.local.get(["darkSites", "overrides"]);
+      const data = matcher.buildSettingsExport(darkSites, overrides);
+      const overrideCount = Object.values(data.overrides).reduce((n, list) => n + list.length, 0);
+      const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `dark-inverter-settings-${data.exportedAt.slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      showBackupStatus(`Exported ${plural(data.darkSites.length, "site")} and ${plural(overrideCount, "element override")}.`);
+    } catch (err) {
+      showBackupStatus(`Export failed: ${(err && err.message) || err}`, true);
+    }
+  });
+
+  importBtn.addEventListener("click", () => {
+    importFileInput.value = "";
+    importFileInput.click();
+  });
+
+  importFileInput.addEventListener("change", async () => {
+    const file = importFileInput.files && importFileInput.files[0];
+    if (!file) return;
+    if (file.size > 1024 * 1024) {
+      showBackupStatus("That file is too large (over 1 MB).", true);
+      return;
+    }
+    try {
+      const parsed = matcher.parseSettingsImport(await file.text());
+      if (!parsed.ok) {
+        showBackupStatus(parsed.error, true);
+        return;
+      }
+      const { darkSites = [], overrides = {} } = await chrome.storage.local.get(["darkSites", "overrides"]);
+      const merged = matcher.mergeSettingsImport(darkSites, overrides, parsed);
+      if (merged.sitesAdded === 0 && merged.overridesAdded === 0) {
+        showBackupStatus("Nothing new to import: everything in that file is already saved.");
+        return;
+      }
+      await chrome.storage.local.set({ darkSites: merged.darkSites, overrides: merged.overrides });
+      const notes = [];
+      const existing = merged.sitesExisting + merged.overridesExisting;
+      if (existing) notes.push(`${existing} already saved`);
+      if (parsed.skipped) notes.push(`${parsed.skipped} invalid or duplicate`);
+      showBackupStatus(
+        `Added ${plural(merged.sitesAdded, "site")} and ${plural(merged.overridesAdded, "element override")}` +
+          (notes.length ? ` (skipped ${notes.join(", ")}).` : ".")
+      );
+    } catch (err) {
+      showBackupStatus(`Import failed: ${(err && err.message) || err}`, true);
+    }
+  });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;

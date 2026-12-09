@@ -456,56 +456,102 @@
             document.documentElement.appendChild(bar);
           }
 
-          function isUniqueSelector(sel, targetEl) {
-            if (!sel || sel.length > 512) return false;
+          // Selectors are built per root: inside a web component the part for the shadow tree is joined
+          // to its host's selector with " >>> " (see site-matcher.js splitDeepSelector).
+          const MAX_SELECTOR = 512;
+          const STABLE_ATTRS = ["data-testid", "data-test-id", "data-qa", "data-cy", "aria-label", "name", "role"];
+
+          function deepElementFromPoint(x, y) {
+            let el = document.elementFromPoint(x, y);
+            for (let depth = 0; el && depth < 8; depth++) {
+              let sr = null;
+              try {
+                sr = chrome.dom && chrome.dom.openOrClosedShadowRoot ? chrome.dom.openOrClosedShadowRoot(el) : el.shadowRoot;
+              } catch {
+                sr = el.shadowRoot;
+              }
+              if (!sr || typeof sr.elementFromPoint !== "function") break;
+              const inner = sr.elementFromPoint(x, y);
+              if (!inner || inner === el) break;
+              el = inner;
+            }
+            return el;
+          }
+
+          function isUniqueIn(root, sel, targetEl) {
+            if (!sel || sel.length > MAX_SELECTOR) return false;
             try {
-              const matches = document.querySelectorAll(sel);
+              const matches = root.querySelectorAll(sel);
               return matches.length === 1 && matches[0] === targetEl;
             } catch {
               return false;
             }
           }
 
-          function buildSelector(targetEl, includeClasses) {
-            if (targetEl.id) {
-              const byId = `#${CSS.escape(targetEl.id)}`;
-              if (byId.length <= 512) return byId;
+          // Hashed / state classes ("css-1x2y3z", "sc-AxjAm", "is-active") break on the next deploy or click
+          function isStableClass(cls) {
+            if (!cls || cls.length > 40) return false;
+            if (/^(?:is|has)-|(?:^|-)(?:active|hover|focus|open|selected|visible|hidden|loading)$/.test(cls)) return false;
+            if (/^(?:css|sc|jsx|emotion|styled|svelte)-|__[a-z0-9]{5,}$|_[a-z0-9]{5,}$/i.test(cls)) return false;
+            const digits = (cls.match(/[0-9]/g) || []).length;
+            return digits <= 2;
+          }
+
+          function stableAttrPart(el) {
+            for (const name of STABLE_ATTRS) {
+              const value = el.getAttribute(name);
+              if (value && value.length <= 80) return `${el.tagName.toLowerCase()}[${name}="${CSS.escape(value)}"]`;
             }
+            return "";
+          }
+
+          /** Unique selector for targetEl within its own root (document or shadow root). */
+          function buildLocalSelector(targetEl, root) {
+            const isDocRoot = root === document;
+            if (targetEl.id && isUniqueIn(root, `#${CSS.escape(targetEl.id)}`, targetEl)) return `#${CSS.escape(targetEl.id)}`;
+            const ownAttr = stableAttrPart(targetEl);
+            if (ownAttr && isUniqueIn(root, ownAttr, targetEl)) return ownAttr;
             const parts = [];
             let el = targetEl;
-            while (el && el !== document.body && el !== document.documentElement) {
-              if (el.id) {
-                const byId = `#${CSS.escape(el.id)}`;
-                parts.unshift(byId);
+            while (el && !(isDocRoot && (el === document.body || el === document.documentElement))) {
+              if (el !== targetEl && el.id && isUniqueIn(root, `#${CSS.escape(el.id)}`, el)) {
+                parts.unshift(`#${CSS.escape(el.id)}`);
                 break;
               }
-              let part = el.tagName.toLowerCase();
-              if (includeClasses && el.classList.length) {
-                part += "." + CSS.escape(el.classList[0]);
+              let part = stableAttrPart(el) || el.tagName.toLowerCase();
+              if (part === el.tagName.toLowerCase()) {
+                const cls = Array.from(el.classList).find(isStableClass);
+                if (cls) part += "." + CSS.escape(cls);
               }
               const parent = el.parentElement;
               if (parent) {
-                const siblings = Array.from(parent.children).filter(
-                  (c) => c.tagName === el.tagName
-                );
-                if (siblings.length > 1) {
+                const siblings = Array.from(parent.children).filter((c) => c.tagName === el.tagName);
+                if (siblings.length > 1 && !isUniqueIn(parent, `:scope > ${part}`, el)) {
                   part += `:nth-of-type(${siblings.indexOf(el) + 1})`;
                 }
               }
               parts.unshift(part);
               const candidate = parts.join(" > ");
-              if (isUniqueSelector(candidate, targetEl)) return candidate;
+              if (isUniqueIn(root, candidate, targetEl)) return candidate;
               el = parent;
             }
-            return parts.join(" > ");
+            const full = parts.join(" > ");
+            return isDocRoot && !isUniqueIn(root, full, targetEl) && document.body && targetEl !== document.body
+              ? `body > ${full}`
+              : full;
           }
 
           function getSelector(targetEl) {
-            const withClass = buildSelector(targetEl, true);
-            if (withClass && withClass.length <= 512) return withClass;
-            const tagOnly = buildSelector(targetEl, false);
-            if (tagOnly && tagOnly.length <= 512) return tagOnly;
-            return withClass;
+            const segments = [];
+            let el = targetEl;
+            for (let hops = 0; el && hops < 9; hops++) {
+              const root = el.getRootNode();
+              segments.unshift(buildLocalSelector(el, root === document || !root.host ? document : root));
+              if (root === document || !root.host) break;
+              el = root.host;
+            }
+            const selector = segments.join(" >>> ");
+            return selector && selector.length <= MAX_SELECTOR ? selector : "";
           }
 
           function positionBox(target) {
@@ -525,7 +571,7 @@
 
           const onHover = (e) => {
             if (lockedTarget) return;
-            const target = resolvePickTarget(document.elementFromPoint(e.clientX, e.clientY));
+            const target = resolvePickTarget(deepElementFromPoint(e.clientX, e.clientY));
             if (!target) return;
             currentTarget = target;
             positionBox(target);
@@ -545,7 +591,7 @@
               cleanup();
               return;
             }
-            const target = resolvePickTarget(document.elementFromPoint(e.clientX, e.clientY));
+            const target = resolvePickTarget(deepElementFromPoint(e.clientX, e.clientY));
             if (!target) return;
             const selector = getSelector(target);
             if (!selector) {

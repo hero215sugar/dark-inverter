@@ -29,6 +29,33 @@
     "co.in", "co.nz", "co.za", "co.id",
   ]);
 
+  const ASCII_RE = /^[\x00-\x7f]*$/;
+
+  /**
+   * Internationalized domain names: page URLs carry the punycode form ("xn--mnchen-3ya.de"), so a pattern
+   * or exclude typed as "münchen.de" could never match. Converts each non-ASCII label; null if a label
+   * cannot be converted (or mixes a wildcard into a non-ASCII label).
+   */
+  function toAsciiHost(host) {
+    if (ASCII_RE.test(host)) return host;
+    const out = [];
+    for (const label of host.split(".")) {
+      if (ASCII_RE.test(label)) {
+        out.push(label);
+        continue;
+      }
+      if (!label || label.includes("*")) return null;
+      try {
+        const ascii = new URL(`http://${label}.invalid/`).hostname;
+        if (!ascii.endsWith(".invalid") || ascii.slice(0, -8).includes(".")) return null;
+        out.push(ascii.slice(0, -8));
+      } catch {
+        return null;
+      }
+    }
+    return out.join(".");
+  }
+
   function isHttpUrl(url) {
     return typeof url === "string" && /^https?:\/\//i.test(url);
   }
@@ -201,7 +228,10 @@
         return { ok: false, error: "Enter a valid IPv6 address." };
       }
     } else {
-      host = collapseStars(host.toLowerCase());
+      host = toAsciiHost(collapseStars(host.toLowerCase()));
+      if (host === null) {
+        return { ok: false, error: "Host contains invalid characters." };
+      }
       if (!host || host === "*" || host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
         return { ok: false, error: "Enter a valid domain or subdomain (e.g. example.com or *.example.com)." };
       }
@@ -344,8 +374,13 @@
       if (typeof item !== "string") continue;
       const cleaned = item.trim().slice(0, MAX_EXCLUDE_LENGTH);
       if (!cleaned) continue;
-      const collapsed = collapseStars(cleaned);
+      let collapsed = collapseStars(cleaned);
       if (INVALID_PATH_CHARS_RE.test(collapsed)) continue;
+      // Host excludes are compared against the punycode hostname
+      if (!/^[/?#]/.test(collapsed)) {
+        collapsed = toAsciiHost(collapsed.toLowerCase());
+        if (!collapsed) continue;
+      }
       const key = collapsed.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
@@ -619,11 +654,36 @@
   function toggleSiteForUrl(rawSites, targetUrlStr, defaultMode = "dynamic") {
     const normalized = normalizeSites(rawSites);
     if (!isHttpUrl(targetUrlStr)) return normalized;
+    const hostname = new URL(targetUrlStr).hostname.toLowerCase();
     const matched = findMatchingSites(normalized, targetUrlStr);
     if (matched.length > 0) {
+      // Turning one page's site off must not delete a broader rule that also covers other hosts, along
+      // with its tags, excludes and contrast: "*.example.com" gets this host as an exclude instead.
       const matchedPatterns = new Set(matched.map((s) => s.pattern));
-      return normalized.filter((s) => !matchedPatterns.has(s.pattern));
+      const next = [];
+      for (const s of normalized) {
+        if (!matchedPatterns.has(s.pattern)) {
+          next.push(s);
+          continue;
+        }
+        const parsed = parseSitePattern(s.pattern);
+        if (!parsed.ok || !parsed.host.includes("*")) continue; // rule only covers this host: remove it
+        const excludes = normalizeExcludes([...s.excludes, hostname]);
+        // Exclude list full: fall back to removing the rule so the toggle still works
+        if (excludes.some((ex) => ex.toLowerCase() === hostname)) next.push({ ...s, excludes });
+      }
+      return next;
     }
+    // Turning it back on: lift a host exclude (e.g. one added above) from a broader rule that would
+    // otherwise match, so the page gets that rule's settings back instead of a new bare entry.
+    let restored = false;
+    const next = normalized.map((s) => {
+      const excludes = s.excludes.filter((ex) => ex.toLowerCase() !== hostname);
+      if (excludes.length === s.excludes.length || !matchesSitePattern(s.pattern, targetUrlStr, excludes)) return s;
+      restored = true;
+      return { ...s, excludes };
+    });
+    if (restored) return next;
     const origin = new URL(targetUrlStr).origin;
     return [...normalized, { pattern: origin, tags: [], mode: normalizeMode(defaultMode), detect: true, contrast: null, excludes: [] }];
   }
@@ -726,8 +786,189 @@
     return formatNormalized({ ...parsed, host: nextHost });
   }
 
+  // ---- Element override selectors --------------------------------------------------------------------
+  // An override inside a web component is saved as "host-selector >>> inner-selector" (one ">>>" per
+  // open shadow root crossed). ">>>" was a CSS shadow-piercing combinator that browsers dropped, so it
+  // never appears in a selector that is valid today and cannot collide with one.
+  const DEEP_SELECTOR_SEPARATOR = ">>>";
+  const MAX_SELECTOR_LENGTH = 512;
+  const MAX_SHADOW_HOPS = 8;
+
+  /** The per-root parts of an override selector, or null when it is empty, too long or has an empty part. */
+  function splitDeepSelector(selector) {
+    if (typeof selector !== "string") return null;
+    const trimmed = selector.trim();
+    if (!trimmed || trimmed.length > MAX_SELECTOR_LENGTH) return null;
+    const parts = trimmed.split(DEEP_SELECTOR_SEPARATOR).map((p) => p.trim());
+    if (parts.length > MAX_SHADOW_HOPS + 1 || parts.some((p) => !p)) return null;
+    return parts;
+  }
+
+  /** Checks shape and, where a DOM is available, CSS syntax of every part. */
+  function isValidOverrideSelector(selector) {
+    const parts = splitDeepSelector(selector);
+    if (!parts) return false;
+    if (typeof document === "undefined" || typeof document.createDocumentFragment !== "function") return true;
+    try {
+      const frag = document.createDocumentFragment();
+      for (const part of parts) frag.querySelector(part);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function normalizeOverrideAction(action) {
+    return action === "keep" || action === "contrast" ? action : "invert";
+  }
+
+  /** A stored override item, or null when unusable. Keeps only known fields. */
+  function normalizeOverrideItem(item) {
+    if (!item || typeof item !== "object" || !isValidOverrideSelector(item.selector)) return null;
+    const out = { selector: item.selector.trim(), action: normalizeOverrideAction(item.action), enabled: item.enabled !== false };
+    if (typeof item.tag === "string" && item.tag) out.tag = item.tag.slice(0, 32).toLowerCase();
+    return out;
+  }
+
+  // ---- Settings export / import ----------------------------------------------------------------------
+  const SETTINGS_FORMAT = "dark-inverter-settings";
+  const SETTINGS_VERSION = 1;
+  const MAX_IMPORT_BYTES = 1024 * 1024;
+  const MAX_IMPORT_SITES = 2000;
+  const MAX_IMPORT_OVERRIDE_KEYS = 1000;
+  const MAX_OVERRIDES_PER_KEY = 200;
+
+  /** Override keys are the picker's page origin or any valid site pattern; kept as written so they merge. */
+  function isValidOverrideKey(key) {
+    return typeof key === "string" && key.length > 0 && key.length <= MAX_PATTERN_LENGTH && parseSitePattern(key).ok;
+  }
+
+  function normalizeOverrides(raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    for (const [key, list] of Object.entries(raw)) {
+      if (!isValidOverrideKey(key) || !Array.isArray(list)) continue;
+      const seen = new Set();
+      const items = [];
+      for (const item of list) {
+        const norm = normalizeOverrideItem(item);
+        if (!norm || seen.has(norm.selector)) continue;
+        seen.add(norm.selector);
+        items.push(norm);
+      }
+      if (items.length) out[key] = items;
+    }
+    return out;
+  }
+
+  /** The JSON-ready export of saved sites and element overrides (global preferences are not included). */
+  function buildSettingsExport(rawSites, rawOverrides, now) {
+    return {
+      format: SETTINGS_FORMAT,
+      version: SETTINGS_VERSION,
+      exportedAt: (now instanceof Date ? now : new Date()).toISOString(),
+      darkSites: normalizeSites(rawSites),
+      overrides: normalizeOverrides(rawOverrides),
+    };
+  }
+
+  /**
+   * Parses an export file's text: { ok: true, darkSites, overrides, skipped } or { ok: false, error }.
+   * Every entry goes through the same normalizers as saved settings; unusable ones are counted in `skipped`.
+   */
+  function parseSettingsImport(text) {
+    if (typeof text !== "string" || !text.trim()) return { ok: false, error: "The file is empty." };
+    if (text.length > MAX_IMPORT_BYTES) return { ok: false, error: "The file is too large (over 1 MB)." };
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return { ok: false, error: "The file is not valid JSON." };
+    }
+    if (!data || typeof data !== "object" || data.format !== SETTINGS_FORMAT) {
+      return { ok: false, error: "This is not a Dark Inverter settings file." };
+    }
+    if (typeof data.version !== "number" || data.version > SETTINGS_VERSION) {
+      return { ok: false, error: "This file was made by a newer version of Dark Inverter." };
+    }
+    const rawSites = Array.isArray(data.darkSites) ? data.darkSites.slice(0, MAX_IMPORT_SITES) : [];
+    const darkSites = normalizeSites(rawSites);
+    let skipped = Math.max(0, rawSites.length - darkSites.length);
+    if (Array.isArray(data.darkSites)) skipped += Math.max(0, data.darkSites.length - MAX_IMPORT_SITES);
+
+    const rawOverrides = data.overrides && typeof data.overrides === "object" && !Array.isArray(data.overrides)
+      ? data.overrides
+      : {};
+    const overrides = {};
+    let keys = 0;
+    for (const [key, list] of Object.entries(rawOverrides)) {
+      const count = Array.isArray(list) ? list.length : 1;
+      if (keys >= MAX_IMPORT_OVERRIDE_KEYS || !isValidOverrideKey(key) || !Array.isArray(list)) {
+        skipped += count;
+        continue;
+      }
+      const norm = normalizeOverrides({ [key]: list.slice(0, MAX_OVERRIDES_PER_KEY) })[key] || [];
+      skipped += list.length - norm.length;
+      if (norm.length) {
+        overrides[key] = norm;
+        keys++;
+      }
+    }
+    return { ok: true, darkSites, overrides, skipped };
+  }
+
+  /**
+   * Adds imported sites and overrides that are not saved yet. Existing entries are never changed, so an
+   * import cannot silently rewrite a rule the user tuned. Returns the merged values and counts.
+   */
+  function mergeSettingsImport(currentSites, currentOverrides, imported) {
+    const sites = normalizeSites(currentSites);
+    const known = new Set(sites.map((s) => s.pattern));
+    let sitesAdded = 0;
+    let sitesExisting = 0;
+    for (const site of imported.darkSites || []) {
+      if (known.has(site.pattern)) {
+        sitesExisting++;
+        continue;
+      }
+      known.add(site.pattern);
+      sites.push(site);
+      sitesAdded++;
+    }
+
+    const overrides =
+      currentOverrides && typeof currentOverrides === "object" && !Array.isArray(currentOverrides)
+        ? { ...currentOverrides }
+        : {};
+    let overridesAdded = 0;
+    let overridesExisting = 0;
+    for (const [key, list] of Object.entries(imported.overrides || {})) {
+      const existing = Array.isArray(overrides[key]) ? overrides[key].slice() : [];
+      const selectors = new Set(existing.map((o) => o && o.selector));
+      for (const item of list) {
+        if (selectors.has(item.selector) || existing.length >= MAX_OVERRIDES_PER_KEY) {
+          overridesExisting++;
+          continue;
+        }
+        selectors.add(item.selector);
+        existing.push(item);
+        overridesAdded++;
+      }
+      if (existing.length) overrides[key] = existing;
+    }
+    return { darkSites: sites, overrides, sitesAdded, sitesExisting, overridesAdded, overridesExisting };
+  }
+
   return {
     isHttpUrl,
+    toAsciiHost,
+    splitDeepSelector,
+    isValidOverrideSelector,
+    normalizeOverrideItem,
+    normalizeOverrides,
+    buildSettingsExport,
+    parseSettingsImport,
+    mergeSettingsImport,
     parseSitePattern,
     normalizePatternString,
     normalizeTags,
