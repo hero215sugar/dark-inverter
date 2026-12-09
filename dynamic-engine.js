@@ -718,13 +718,18 @@
                   updated.href = href;
                   updated.loaded = true;
                   updated.inFlightHref = null;
+                  updated.failed = null;
                   processedSources.set(link, updated);
                 } else {
+                  entry.failed = (res && res.error) || "fetch failed";
                   processedSources.set(link, entry);
                 }
-              } catch {
+              } catch (err) {
                 const entry = processedSources.get(link);
-                if (entry) entry.inFlightHref = null;
+                if (entry) {
+                  entry.inFlightHref = null;
+                  entry.failed = (err && err.message) || "fetch failed";
+                }
               }
             })()
           );
@@ -1652,7 +1657,32 @@
       getLastDetection: () => lastDetection,
       getContrastLevel: () => contrastLevel,
       isActive: () => active,
+      getStats,
     };
+
+    /** Read-only counters for the diagnostic log. */
+    function getStats() {
+      let rewritten = 0;
+      let pending = 0;
+      const failed = [];
+      for (const entry of processedSources.values()) {
+        if (!entry) continue;
+        if (entry.styleEl) rewritten++;
+        if (entry.inFlightHref) pending++;
+        if (entry.failed && failed.length < 10) failed.push({ href: entry.href || "", error: entry.failed });
+      }
+      return {
+        sources: processedSources.size,
+        rewritten,
+        pending,
+        failed,
+        shadowRoots: trackedShadowRoots.size,
+        adoptedRoots: adoptedRoots.size,
+        inlineRewrites: savedInlineProps.size,
+        svgAttrRewrites: savedSvgAttrs.size,
+        contrastFixes: savedContrastColors.size,
+      };
+    }
   }
 
   return {

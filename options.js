@@ -521,6 +521,39 @@
     }
   }
 
+  /** Asks an open tab on this override site for its diagnostic log and copies it. */
+  async function copyDiagnosticLog(originKey, btn) {
+    const label = "Copy diagnostic log";
+    const flash = (text) => {
+      btn.textContent = text;
+      setTimeout(() => {
+        btn.textContent = label;
+      }, 2500);
+    };
+    try {
+      const tabs = await chrome.tabs.query({});
+      const tab = tabs.find((t) => {
+        if (!t.id || !t.url || !matcher.isHttpUrl(t.url)) return false;
+        try {
+          if (new URL(t.url).origin === originKey) return true;
+        } catch {
+          return false;
+        }
+        return matcher.matchesSitePattern(originKey, t.url);
+      });
+      if (!tab) {
+        flash("Open this site in a tab first");
+        return;
+      }
+      const res = await chrome.tabs.sendMessage(tab.id, { type: "diagnose" });
+      if (!res || !res.ok) throw new Error(res?.error || "no response");
+      await navigator.clipboard.writeText(res.text);
+      flash("Copied");
+    } catch {
+      flash("Couldn't read the tab, reload it");
+    }
+  }
+
   async function renderOverrides() {
     const seq = ++overridesRenderSeq;
     const { overrides = {} } = await chrome.storage.local.get("overrides");
@@ -547,7 +580,17 @@
 
     for (const origin of origins) {
       const h3 = document.createElement("h3");
-      h3.textContent = origin;
+      h3.className = "override-origin";
+      const originText = document.createElement("span");
+      originText.textContent = origin;
+      h3.appendChild(originText);
+      const logBtn = document.createElement("button");
+      logBtn.type = "button";
+      logBtn.className = "btn-ghost";
+      logBtn.textContent = "Copy diagnostic log";
+      logBtn.title = "Build a log from an open tab on this site and copy it, for an issue or an AI chat";
+      logBtn.addEventListener("click", () => copyDiagnosticLog(origin, logBtn));
+      h3.appendChild(logBtn);
       overrideListEl.appendChild(h3);
 
       for (const item of overrides[origin]) {

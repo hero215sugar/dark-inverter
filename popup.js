@@ -20,6 +20,7 @@
   };
   const pickBtn = document.getElementById("pick");
   const manageBtn = document.getElementById("manage");
+  const diagBtn = document.getElementById("diag");
   const ruleInfoEl = document.getElementById("ruleInfo");
 
   let selectedMode = "dynamic";
@@ -358,6 +359,8 @@
           function showActionChooser(target, selector) {
             lockedTarget = target;
             lockedSelector = selector;
+            // Read by content.js (same isolated world) for the diagnostic log
+            window.__darkInverterLastPick = selector;
             positionBox(target);
             label.style.display = "none";
             if (document.body) document.body.style.cursor = prevCursor;
@@ -435,6 +438,14 @@
                 "Boost text clarity on this element without inverting colors",
                 "#2e6b4e",
                 () => commitPick("contrast")
+              )
+            );
+            bar.appendChild(
+              makeActionBtn(
+                "4 · Log only",
+                "Save nothing; include this element in the diagnostic log (popup → Copy diagnostic log)",
+                "#5a4a8a",
+                () => cleanup()
               )
             );
             bar.appendChild(
@@ -555,6 +566,7 @@
             if (e.key === "1") { e.preventDefault(); e.stopPropagation(); commitPick("invert"); }
             else if (e.key === "2") { e.preventDefault(); e.stopPropagation(); commitPick("keep"); }
             else if (e.key === "3") { e.preventDefault(); e.stopPropagation(); commitPick("contrast"); }
+            else if (e.key === "4") { e.preventDefault(); e.stopPropagation(); cleanup(); }
           };
 
           document.addEventListener("pointerdown", blockPointer, true);
@@ -568,6 +580,19 @@
       window.close();
     } catch {
       setRuleHint("Cannot pick elements on this page");
+    }
+  });
+
+  diagBtn.addEventListener("click", async () => {
+    const tab = await getActiveTab();
+    if (!tab?.id || !tab?.url || !matcher.isHttpUrl(tab.url)) return;
+    try {
+      const res = await chrome.tabs.sendMessage(tab.id, { type: "diagnose" });
+      if (!res || !res.ok) throw new Error(res?.error || "no response");
+      await navigator.clipboard.writeText(res.text);
+      setRuleHint("Diagnostic log copied. Paste it into an issue or AI chat.");
+    } catch {
+      setRuleHint("Couldn't build a log here. Turn the site on and reload the tab first.");
     }
   });
 
