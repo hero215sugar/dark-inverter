@@ -865,7 +865,8 @@
     }
     // Colors drawn over photos/video (Instagram's --ig-text-on-media) must keep contrast with the media, not the page
     if (MEDIA_SURFACE_NAME_RE.test(propName)) return null;
-    let name = propName.toLowerCase();
+    // camelCase "on" + surface reads like "on-": Reddit's --color-brand-onBackground is the text on its brand color
+    let name = propName.replace(/([-_]on)(?=[A-Z])/g, "$1-").toLowerCase();
     // Only the part before "on-" names what this color is ("--border-on-dark" is a border); with nothing
     // there it is the foreground of that surface.
     const on = ON_SURFACE_RE.exec(name);
@@ -930,17 +931,18 @@
     if (targetTheme === "light" && /scrim/.test(propLower)) return null;
     const triplet = parseChannelTriplet(val);
     if (triplet) {
-      const next = transformChannelTriplet(propLower, triplet, targetTheme, opts);
+      const next = transformChannelTriplet(prop, triplet, targetTheme, opts);
       return next === null ? null : [[prop, next]];
     }
     if (!isColorLikeCustomPropValue(val)) return null;
     const sample = extractFirstColorFromValue(val);
     if (!sample) return null;
-    const role = inferCustomPropertyRole(propLower, sample, targetTheme);
+    // Role helpers get the name as written: camelCase "onBackground" is only visible before lowercasing
+    const role = inferCustomPropertyRole(prop, sample, targetTheme);
     if (!role) return null;
     const nextVal = transformValueColors(val, role, targetTheme, opts);
     const pairs = [[prop, nextVal]];
-    if (customPropertyNameRole(propLower) === undefined && !propLower.startsWith("--dark-inverter-")) {
+    if (customPropertyNameRole(prop) === undefined && !propLower.startsWith("--dark-inverter-")) {
       for (const variantRole of ["bg", "text"]) {
         if (variantRole === role) continue;
         const variantVal = transformValueColors(val, variantRole, targetTheme, opts);

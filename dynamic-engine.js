@@ -49,6 +49,13 @@
   // Media-aware Auto-Contrast: text whose ancestors are all transparent is hit-tested to find what is
   // painted beneath it (layout is clean during the read phase, so this costs no forced reflow)
   const MAX_HIT_TESTS = 150;
+  // White labels on vivid accents (prefersWhiteText): accents up to this luminance carry white at 3:1 or more
+  const WHITE_TEXT_ACCENT_MAX_LUMINANCE = 0.3;
+  const ACCENT_MIN_CHROMA = 96;
+  // Largest box (and ancestor distance) whose background is darkened behind white text: badges and buttons
+  const CHIP_MAX_WIDTH = 360;
+  const CHIP_MAX_HEIGHT = 72;
+  const CHIP_MAX_DEPTH = 5;
   const MEDIA_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "PICTURE", "IFRAME", "EMBED", "OBJECT", "IMAGE"]);
   const MEDIA_UNDER = Object.freeze({ media: true });
   // Player chrome (YouTube controls, inline hover previews) is drawn over video: never recolor it.
@@ -1276,7 +1283,12 @@
       savedInlineProps.clear();
     }
 
-    function getEffectiveBackground(el, hitBudget) {
+    /**
+     * The color painted behind el's text. info (optional) receives { owner, depth }: the element whose opaque
+     * background that is (an ancestor `depth` levels up, or a surface found by hit-testing), when nothing
+     * translucent sits in between; owner is null otherwise.
+     */
+    function getEffectiveBackground(el, hitBudget, info) {
       const canvas =
         targetTheme === "light"
           ? { r: 250, g: 250, b: 250, a: 1 }
@@ -1284,8 +1296,14 @@
       const layers = [];
       let cur = el;
       let base = canvas;
+      let baseOwner = null;
+      let depth = 0;
       let accumulatedAlpha = 0;
       let foundNonRootSurface = false;
+      if (info) {
+        info.owner = null;
+        info.depth = 0;
+      }
 
       while (cur && cur.nodeType === 1) {
         const isRootEl = cur === d.body || cur === d.documentElement;
@@ -1300,6 +1318,7 @@
           if (parsed && parsed.a > 0) {
             if (parsed.a >= 0.99) {
               base = { r: parsed.r, g: parsed.g, b: parsed.b, a: 1 };
+              if (!isRootEl) baseOwner = cur;
               accumulatedAlpha = 1;
               if (!isRootEl) foundNonRootSurface = true;
               break;
@@ -1321,17 +1340,27 @@
         cur =
           cur.parentElement ||
           (typeof cur.getRootNode === "function" ? cur.getRootNode().host || null : null);
+        depth++;
       }
 
       // No non-root ancestor painted an opaque surface (only transparent boxes down to body/html):
       // something that is NOT an ancestor may be painted under the text (thumbnail titles over images,
       // captions over video, positioned cards). Hit-test once.
       if (!foundNonRootSurface && hitBudget && hitBudget.left > 0) {
-        const under = probeSurfaceUnder(el, hitBudget);
+        const hit = {};
+        const under = probeSurfaceUnder(el, hitBudget, hit);
         if (under === MEDIA_UNDER) return null;
-        if (under) base = under;
+        if (under) {
+          base = under;
+          baseOwner = hit.owner || null;
+          depth = 0; // not an ancestor
+        }
       }
 
+      if (info && layers.length === 0) {
+        info.owner = baseOwner;
+        info.depth = depth;
+      }
       let result = base;
       for (let i = layers.length - 1; i >= 0; i--) {
         result = compositeOver(layers[i], result);
@@ -1344,7 +1373,7 @@
      * a url() background (contrast against pixels is unknowable: leave the text alone), the color of
      * the first opaque non-ancestor surface, or null when nothing useful was found.
      */
-    function probeSurfaceUnder(el, hitBudget) {
+    function probeSurfaceUnder(el, hitBudget, info) {
       if (typeof el.getBoundingClientRect !== "function") return null;
       const rootNode = typeof el.getRootNode === "function" ? el.getRootNode() : d;
       const probeRoot =
@@ -1385,7 +1414,10 @@
         }
         if (cs.backgroundImage && cs.backgroundImage.indexOf("url(") !== -1) return MEDIA_UNDER;
         const bg = colorEngine.parseColor(cs.backgroundColor);
-        if (bg && bg.a >= 0.99) return { r: bg.r, g: bg.g, b: bg.b, a: 1 };
+        if (bg && bg.a >= 0.99) {
+          if (info) info.owner = below;
+          return { r: bg.r, g: bg.g, b: bg.b, a: 1 };
+        }
       }
       return null;
     }
@@ -1458,6 +1490,55 @@
         restoreContrastForElement(el);
       }
       savedContrastColors.clear();
+    }
+
+    /**
+     * Dark neutral text on a vivid accent dark enough to carry white text (WCAG non-text level, 3:1): badges and
+     * buttons are drawn with white labels natively (Reddit's orange badge, YouTube's red one). On a dark site in
+     * Light mode the label was white and our text rule turned it dark; it goes back to white here.
+     */
+    function prefersWhiteText(fg, bg) {
+      if (!fg || !bg || fg.a < 0.9) return false;
+      if (Math.max(fg.r, fg.g, fg.b) - Math.min(fg.r, fg.g, fg.b) >= 24) return false; // colored text: keep
+      if (colorEngine.relativeLuminance(fg.r, fg.g, fg.b) > 0.05) return false;
+      const { s } = colorEngine.rgbToHsl(bg.r, bg.g, bg.b);
+      if (s < 0.5 || Math.max(bg.r, bg.g, bg.b) - Math.min(bg.r, bg.g, bg.b) < ACCENT_MIN_CHROMA) return false;
+      return colorEngine.relativeLuminance(bg.r, bg.g, bg.b) <= WHITE_TEXT_ACCENT_MAX_LUMINANCE;
+    }
+
+    /**
+     * The element whose background may be darkened behind white text: el itself when it paints an opaque
+     * background, else the badge/button-sized box painting it (Reddit's badge holds its number in an inner
+     * element). Never a page-sized surface.
+     */
+    function accentSurface(el, cs, bgInfo) {
+      const own = colorEngine.parseColor(cs.backgroundColor);
+      if (own && own.a >= 0.99) return el;
+      const owner = bgInfo && bgInfo.owner;
+      if (!owner || owner === d.body || owner === d.documentElement || isProtectedElement(owner)) return null;
+      if (bgInfo.depth > CHIP_MAX_DEPTH) return null;
+      try {
+        const r = owner.getBoundingClientRect();
+        if (!r || r.width <= 0 || r.height <= 0 || r.width > CHIP_MAX_WIDTH || r.height > CHIP_MAX_HEIGHT) return null;
+      } catch {
+        return null;
+      }
+      return owner;
+    }
+
+    /** Writes that put white text on a vivid accent (darkening the accent when needed), or null. */
+    function planWhiteOnAccent(el, cs, isInput, bg, bgInfo, target) {
+      const white = { r: 255, g: 255, b: 255, a: 1 };
+      const formatted = colorEngine.formatColor(white);
+      if (colorEngine.effectiveContrast(white, bg) >= target) return [{ el, isInput, formatted, formattedBg: null }];
+      if (isInput) return null;
+      const surface = accentSurface(el, cs, bgInfo);
+      if (!surface) return null;
+      const darker = colorEngine.ensureContrast(bg, white, target); // same hue, lower lightness
+      if (colorEngine.effectiveContrast(white, darker) < target) return null;
+      const formattedBg = colorEngine.formatColor(darker);
+      if (surface === el) return [{ el, isInput, formatted, formattedBg }];
+      return [{ el, isInput, formatted, formattedBg: null }, { el: surface, bgOnly: true, formattedBg }];
     }
 
     /**
@@ -1579,7 +1660,8 @@
         if (!fg || fg.a < 0.2) continue;
 
         checked++;
-        let bg = getEffectiveBackground(el);
+        let bgInfo = {};
+        let bg = getEffectiveBackground(el, null, bgInfo);
         if (!bg) continue;
         // WCAG 1.4.3 / 1.4.6: large text (>= 24px, or >= 18.66px bold) has a lower threshold.
         // Elements picked with "High contrast" enforce at least AAA clarity even if the page guard is Off/AA.
@@ -1593,14 +1675,23 @@
         if (target <= 0) continue;
         // Measure translucent text as rendered (composited over its background)
         let ratio = colorEngine.effectiveContrast(fg, bg);
-        if (ratio >= target) continue;
+        if (ratio >= target && !prefersWhiteText(fg, bg)) continue;
         // Failing text over a fully transparent ancestor chain: check what is really painted under it
         // (image/video -> leave alone; a positioned card -> measure against it). Capped per pass.
-        if (hitBudget.left > 0) {
-          bg = getEffectiveBackground(el, hitBudget);
+        if (ratio < target && hitBudget.left > 0) {
+          bgInfo = {};
+          bg = getEffectiveBackground(el, hitBudget, bgInfo);
           if (!bg) continue;
           ratio = colorEngine.effectiveContrast(fg, bg);
-          if (ratio >= target) continue;
+          if (ratio >= target && !prefersWhiteText(fg, bg)) continue;
+        }
+        if (prefersWhiteText(fg, bg)) {
+          const plan = planWhiteOnAccent(el, cs, isInput, bg, bgInfo, target);
+          if (plan) {
+            pendingWrites.push(...plan);
+            continue;
+          }
+          if (ratio >= target) continue; // white can't make it here: the readable dark text stays
         }
 
         const fixed = colorEngine.ensureContrast(fg, bg, target);
@@ -1625,7 +1716,15 @@
       }
 
       // Batched WRITE phase
-      for (const { el, isInput, formatted, formattedBg } of pendingWrites) {
+      for (const { el, isInput, formatted, formattedBg, bgOnly } of pendingWrites) {
+        if (bgOnly) {
+          // The badge/button box behind white text (planWhiteOnAccent)
+          snapshotContrastProps(el, ["background-color"]);
+          el.style.setProperty("background-color", formattedBg, "important");
+          if (!el.hasAttribute("data-dark-inverter-contrast")) el.setAttribute("data-dark-inverter-contrast", "1");
+          markOwnStyle(el);
+          continue;
+        }
         const propsToSet = isInput
           ? ["color", "-webkit-text-fill-color", "caret-color"]
           : ["color"];
