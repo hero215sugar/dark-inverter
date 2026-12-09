@@ -101,7 +101,7 @@ There is no build, lint, or test command.
 ### Security-sensitive code (do not regress)
 - **`fetch-css` / `fetch-image` proxies in `background.js`**:
   - Require `sender.frameId === 0` and validate `sender.url` origin against `sender.tab.url` on saved Dynamic/Light-mode sites.
-  - Use `redirect: "manual"` with a bounded hop loop, checking `isFetchTargetAllowed` *before* every hop and before inspecting `res.status` (no blind SSRF or status oracles).
+  - Refuse every redirect (`fetchWithoutRedirects`): `redirect: "manual"` yields an opaque `opaqueredirect` with no readable `Location`, so a hop can never be vetted before it is sent, and `follow` would send it first (blind SSRF).
   - Block loopback, private, link-local, multicast, and reserved IPv4/IPv6 ranges, trailing-dot hosts (`localhost.`), `.local`/`.internal`, and single-label intranet hostnames.
   - Never serve or cache private/loopback CSS across public tabs (`cssCache` checks `finalUrl` and skips private hosts).
   - Use `credentials: "omit"`, strict MIME checks, streamed byte caps, and cancel response bodies on early returns.

@@ -490,6 +490,20 @@
     return fallback && fallback.ratio > originalRatio ? fallback.color : original;
   }
 
+  // Weight for handing one lightness rule over to the next across [lo, hi] instead of at a single
+  // cut-off: 0 at or below lo, 1 at or above hi. A hard cut made neighbouring inputs land far apart
+  // (#777 kept as is while #888 dropped to ~#3c3c3c), so a lighter control rendered darker than a
+  // slightly darker one beside it.
+  function handoff(l, lo, hi) {
+    if (l <= lo) return 0;
+    if (l >= hi) return 1;
+    return (l - lo) / (hi - lo);
+  }
+
+  function mix(x, y, w) {
+    return x + (y - x) * w;
+  }
+
   function transformColor(rgba, role, targetTheme, opts) {
     if (!rgba) return null;
     if (rgba.a === 0) return rgba;
@@ -539,11 +553,12 @@
 
     if (targetTheme === "dark") {
       if (role === "bg") {
-        if (l > 0.5) {
-          const t = (l - 0.5) / 0.5;
-          const nextL = 0.24 - t * 0.165;
-          const nextS = Math.min(s, 0.42);
-          return { ...hslToRgb(h, nextS, nextL), a };
+        // Light surfaces fold to dark ones (white -> L 0.075); dark ones stay. The fold is spread
+        // over 0.42..0.58 instead of cut at 0.5 (see handoff).
+        if (l > 0.42) {
+          const w = handoff(l, 0.42, 0.58);
+          const darkL = 0.24 - ((l - 0.5) / 0.5) * 0.165;
+          return { ...hslToRgb(h, mix(s, Math.min(s, 0.42), w), mix(l, darkL, w)), a };
         }
         // Faint black tint ("darken what's underneath": hover/selected states) -> faint white tint.
         // Heavier black overlays (alpha > 0.25, e.g. Material's 0.32 modal scrim) stay black: turning
@@ -554,21 +569,19 @@
         return rgba;
       }
       if (role === "text") {
-        if (l < 0.58) {
-          if (neutralText) {
-            const t = l / 0.58;
-            const nextL = 0.91 - t * 0.27;
-            return ensureContrast({ ...hslToRgb(h, s, nextL), a }, DARK_CANVAS_RGB, textTarget);
-          }
-          return ensureContrast(rgba, DARK_CANVAS_RGB, textTarget);
+        // Dark neutral text is mirrored to near-white, handing over to "keep as is" across 0.5..0.66
+        if (neutralText && l < 0.66) {
+          const mirroredL = 0.91 - (l / 0.58) * 0.27;
+          const nextL = mix(mirroredL, l, handoff(l, 0.5, 0.66));
+          return ensureContrast({ ...hslToRgb(h, s, nextL), a }, DARK_CANVAS_RGB, textTarget);
         }
-        // Already-light text: keep it unless it misses the level's target on the dark canvas
+        // Colored or already-light text: keep it unless it misses the level's target on the dark canvas
         return ensureContrast(rgba, DARK_CANVAS_RGB, textTarget);
       }
-      if (l > 0.45) {
-        const t = (l - 0.45) / 0.55;
-        const nextL = 0.34 - t * 0.15;
-        return { ...hslToRgb(h, Math.min(s, 0.4), nextL), a };
+      if (l > 0.38) {
+        const w = handoff(l, 0.38, 0.52);
+        const darkL = 0.34 - ((l - 0.45) / 0.55) * 0.15;
+        return { ...hslToRgb(h, mix(s, Math.min(s, 0.4), w), mix(l, darkL, w)), a };
       }
       if (l < 0.25 && s < 0.15 && a < 0.45) {
         return { r: 255, g: 255, b: 255, a };
@@ -582,13 +595,13 @@
       if (l < 0.15 && s < 0.15 && a >= 0.3 && a < 0.9) {
         return rgba;
       }
-      if (l < 0.5) {
-        const t = l / 0.5;
-        const nextL = 0.99 - t * 0.14;
-        const nextS = Math.min(s, 0.45);
+      // Dark surfaces fold to light ones, handing over to "keep as is" across 0.42..0.58
+      if (l < 0.58) {
+        const w = handoff(l, 0.42, 0.58);
+        const lightL = 0.99 - (l / 0.5) * 0.14;
         // Slightly boost alpha on mid-translucent dark panels so they stay crisp over hero images instead of milky fog
-        const nextA = a >= 0.45 && a < 0.92 ? Math.min(0.95, a + 0.15) : a;
-        return { ...hslToRgb(h, nextS, nextL), a: nextA };
+        const lightA = a >= 0.45 && a < 0.92 ? Math.min(0.95, a + 0.15) : a;
+        return { ...hslToRgb(h, mix(Math.min(s, 0.45), s, w), mix(lightL, l, w)), a: mix(lightA, a, w) };
       }
       if (l > 0.85 && s < 0.15) {
         return { r: 24, g: 24, b: 24, a };
@@ -609,10 +622,10 @@
       }
       return ensureContrast(rgba, LIGHT_CANVAS_RGB, textTarget);
     }
-    if (l < 0.55) {
-      const t = l / 0.55;
-      const nextL = 0.87 - t * 0.19;
-      return { ...hslToRgb(h, Math.min(s, 0.4), nextL), a };
+    if (l < 0.62) {
+      const w = handoff(l, 0.48, 0.62);
+      const lightL = 0.87 - (l / 0.55) * 0.19;
+      return { ...hslToRgb(h, mix(Math.min(s, 0.4), s, w), mix(lightL, l, w)), a };
     }
     // Translucent white hairlines/dividers (e.g. rgba(255,255,255,0.1) on dark sites) are a
     // "lighten what's underneath" operator: on a light page the equivalent is the same alpha of black.
@@ -714,21 +727,45 @@
 
   // Role implied by a custom property's name alone: a role, null (never transform), or undefined (the name
   // gives no hint, so the role is guessed from the color's lightness).
+  const NAME_ROLE_PATTERNS = [
+    ["bg", /bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|raised|layer/g],
+    ["border", /border|divider|outline|stroke|ring|separator|shadow|hairline|line/g],
+    ["text", /text|fg|foreground|ink|link|heading|title|label|icon|placeholder/g],
+  ];
+  // Generic words and modifiers: they say "a color" but not which part ("--bg-muted" is still a background)
+  const WEAK_TEXT_NAME_RE = /color|accent|muted|subtle|disabled|action/;
+  // Material's "--md-sys-color-on-surface" / "--on-background": a color drawn ON that surface, i.e. a
+  // foreground. "on-hover" / "on-focus" are states, not surfaces.
+  const ON_SURFACE_RE = /[-_]on[-_](?!(?:hover|focus|active|press|click|select|check|open|disabled)(?![a-z]))/;
+
   function customPropertyNameRole(propName) {
     // "size" must end a word: a bare substring match also hit "--color-emphasized" (Wikipedia's heading
     // color), which then never got transformed and left every heading near-black on a dark page.
     if (/(?:^--.*(?:static|fixed|constant|always|brand-white|brand-black|font|family|anim|transition|duration|spacing|radius|size(?![a-z])|z-index))/i.test(propName)) {
       return null;
     }
-    if (/(?:bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|button-bg|input-bg|base-bg|raised|layer)/i.test(propName)) {
-      return "bg";
+    let name = propName.toLowerCase();
+    // Only the part before "on-" names what this color is ("--border-on-dark" is a border); with nothing
+    // there it is the foreground of that surface.
+    const on = ON_SURFACE_RE.exec(name);
+    if (on) name = name.slice(0, on.index);
+    // The last role word is the head noun: "--sidebar-text" is text and "--text-bg" a background.
+    // Checking the bg words first made every "--card-title" / "--modal-text" / "--on-surface" a
+    // background, which leaves dark text on a dark surface.
+    let role;
+    let end = -1;
+    for (const [candidate, re] of NAME_ROLE_PATTERNS) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(name))) {
+        if (m.index + m[0].length > end) {
+          end = m.index + m[0].length;
+          role = candidate;
+        }
+      }
     }
-    if (/(?:border|divider|outline|stroke|ring|separator|shadow|hairline|line)/i.test(propName)) {
-      return "border";
-    }
-    if (/(?:text|fg|foreground|ink|link|heading|title|label|icon|color|accent|muted|subtle|placeholder|disabled|action)/i.test(propName)) {
-      return "text";
-    }
+    if (role) return role;
+    if (on || WEAK_TEXT_NAME_RE.test(name)) return "text";
     return undefined;
   }
 
