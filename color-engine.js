@@ -777,12 +777,16 @@
   // Role implied by a custom property's name alone: a role, null (never transform), or undefined (the name
   // gives no hint, so the role is guessed from the color's lightness).
   const NAME_ROLE_PATTERNS = [
-    ["bg", /bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|raised|layer/g],
+    // daisyUI: "--color-base-100" is its surface scale and "--color-*-content" the text drawn on a color
+    ["bg", /bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|raised|layer|(?<=colou?r[-_])base[-_]?\d+/g],
     ["border", /border|divider|outline|stroke|ring|separator|shadow|hairline|line/g],
-    ["text", /text|fg|foreground|ink|link|heading|title|label|icon|placeholder/g],
+    ["text", /text|fg|foreground|ink|link|heading|title|label|icon|placeholder|(?<=colou?r[-_][\w-]*)content/g],
   ];
   // Generic words and modifiers: they say "a color" but not which part ("--bg-muted" is still a background)
   const WEAK_TEXT_NAME_RE = /color|accent|muted|subtle|disabled|action/;
+  // Name ends in a hue or neutral, optionally with a shade step: "-gray-950", "-white", "-blue3", "-slate-a5"
+  const PALETTE_NAME_RE =
+    /[-_](?:white|black|gr[ae]y|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|brown|magenta|mauve|sage|olive|sand|tomato|crimson|plum|iris|jade|grass|mint)(?:[-_]?a?\d{1,4})?$/;
   // Material's "--md-sys-color-on-surface" / "--on-background": a color drawn ON that surface, i.e. a
   // foreground. "on-hover" / "on-focus" are states, not surfaces.
   const ON_SURFACE_RE = /[-_]on[-_](?!(?:hover|focus|active|press|click|select|check|open|disabled)(?![a-z]))/;
@@ -814,6 +818,10 @@
       }
     }
     if (role) return role;
+    // A palette step ("--color-gray-950", "--color-white", "--gray-a5") is used for text and backgrounds
+    // alike (Tailwind v4's bg-gray-950 and text-gray-950 read the same variable), so the generic word
+    // "color" must not make it text: treating it as a palette gives it per-role variants instead.
+    if (!on && PALETTE_NAME_RE.test(name)) return undefined;
     if (on || WEAK_TEXT_NAME_RE.test(name)) return "text";
     return undefined;
   }

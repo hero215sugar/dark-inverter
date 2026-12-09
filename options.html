@@ -37,9 +37,8 @@
   }
   * { box-sizing: border-box; }
   body {
-    max-width: 1100px;
-    margin: 24px auto;
-    padding: 0 16px 40px;
+    margin: 24px 0;
+    padding: 0 clamp(16px, 3vw, 48px) 40px;
     background: var(--bg);
     color: var(--fg);
     font-family: system-ui, -apple-system, sans-serif;
@@ -75,6 +74,14 @@
     border-radius: 6px;
     margin-bottom: 16px;
   }
+  /* Preference cards sit side by side when there is room, and stack on narrow windows */
+  .prefs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  .prefs > .pref-card { margin-bottom: 0; }
   .pref-title { font-weight: 500; font-size: 13.5px; }
   .pref-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
   .backup-actions { display: flex; gap: 8px; flex: 0 0 auto; }
@@ -366,36 +373,38 @@
 <body>
   <h1>Dark Inverter Settings</h1>
 
-  <div class="pref-card">
-    <div>
-      <div class="pref-title" id="contrastPrefLabel">Contrast guard</div>
-      <div class="pref-desc">Recolors hard-to-read text and links in Dynamic mode. AAA targets 7:1 (4.5:1 for large text) and may soften brand colors; AA targets 4.5:1 (3:1 for large text).</div>
+  <div class="prefs">
+    <div class="pref-card">
+      <div>
+        <div class="pref-title" id="contrastPrefLabel">Contrast guard</div>
+        <div class="pref-desc">Recolors hard-to-read text and links in Dynamic mode. AAA targets 7:1 (4.5:1 for large text) and may soften brand colors; AA targets 4.5:1 (3:1 for large text).</div>
+      </div>
+      <select id="contrastLevelSelect" aria-labelledby="contrastPrefLabel" style="flex: 0 0 auto; width: auto;">
+        <option value="AAA">WCAG AAA</option>
+        <option value="AA">WCAG AA</option>
+        <option value="off">Off</option>
+      </select>
     </div>
-    <select id="contrastLevelSelect" aria-labelledby="contrastPrefLabel" style="flex: 0 0 auto; width: auto;">
-      <option value="AAA">WCAG AAA</option>
-      <option value="AA">WCAG AA</option>
-      <option value="off">Off</option>
-    </select>
-  </div>
 
-  <div class="pref-card">
-    <div>
-      <div class="pref-title" id="smartIconsLabel">Smart icon inversion (experimental)</div>
-      <div class="pref-desc">In Dynamic mode, small dark icons and logos that would vanish on the dark background are sampled and inverted. Photos, avatars and colorful logos are left alone.</div>
+    <div class="pref-card">
+      <div>
+        <div class="pref-title" id="smartIconsLabel">Smart icon inversion (experimental)</div>
+        <div class="pref-desc">In Dynamic mode, small dark icons and logos that would vanish on the dark background are sampled and inverted. Photos, avatars and colorful logos are left alone.</div>
+      </div>
+      <button type="button" id="smartIconsToggle" class="toggle on" role="switch" aria-checked="true" aria-labelledby="smartIconsLabel"></button>
     </div>
-    <button type="button" id="smartIconsToggle" class="toggle on" role="switch" aria-checked="true" aria-labelledby="smartIconsLabel"></button>
-  </div>
 
-  <div class="pref-card backup">
-    <div>
-      <div class="pref-title" id="backupLabel">Backup &amp; share</div>
-      <div class="pref-desc">Save your sites and element overrides to a file, or add the ones from a file. Importing only adds entries you don't have yet and never changes existing ones. Contrast and icon preferences are not included.</div>
-      <p id="backupStatus" class="backup-status" role="status" aria-live="polite" hidden></p>
-    </div>
-    <div class="backup-actions" role="group" aria-labelledby="backupLabel">
-      <button type="button" id="exportBtn" class="btn-secondary">Export…</button>
-      <button type="button" id="importBtn" class="btn-secondary">Import…</button>
-      <input type="file" id="importFile" accept=".json,application/json" hidden>
+    <div class="pref-card backup">
+      <div>
+        <div class="pref-title" id="backupLabel">Backup &amp; share</div>
+        <div class="pref-desc">Save your sites and element overrides to a file, or add the ones from a file. Importing only adds entries you don't have yet and never changes existing ones. Contrast and icon preferences are not included.</div>
+        <p id="backupStatus" class="backup-status" role="status" aria-live="polite" hidden></p>
+      </div>
+      <div class="backup-actions" role="group" aria-labelledby="backupLabel">
+        <button type="button" id="exportBtn" class="btn-secondary">Export…</button>
+        <button type="button" id="importBtn" class="btn-secondary">Import…</button>
+        <input type="file" id="importFile" accept=".json,application/json" hidden>
+      </div>
     </div>
   </div>
 
