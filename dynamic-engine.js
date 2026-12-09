@@ -869,7 +869,8 @@
           // Never transform our own output twice (refreshes re-visit the same subtree; a twice-mapped
           // color can flip back, e.g. a white tint becoming dark again)
           if (saved && saved.written === val) continue;
-          const next = colorEngine.transformValueColors(val, role, targetTheme, cssOpts());
+          const opts = SVG_COLOR_ATTRS.includes(prop) ? colorEngine.paintOpts(cssOpts()) : cssOpts();
+          const next = colorEngine.transformValueColors(val, role, targetTheme, opts);
           if (next !== val) {
             const priority =
               typeof el.style.getPropertyPriority === "function"
@@ -896,6 +897,48 @@
             propMap.delete(prop);
             if (propMap.size === 0) savedInlineProps.delete(el);
           }
+        }
+        // Custom properties defined inline (Instagram's chat widget sets its dark palette with
+        // style="--ig-primary-background: 33, 35, 40"). Our own --dark-inverter-* variants are never sources.
+        const customNames = [];
+        for (let i = 0; i < el.style.length; i++) {
+          const name = el.style[i];
+          if (name.startsWith("--") && !name.startsWith("--dark-inverter-")) customNames.push(name);
+        }
+        for (const name of customNames) {
+          const val = el.style.getPropertyValue(name);
+          const saved = propMap ? propMap.get(name) : null;
+          if (saved && saved.written === val) continue;
+          const pairs = colorEngine.transformCustomProperty(name, val.trim(), targetTheme, cssOpts());
+          if (!pairs) {
+            if (saved) {
+              propMap.delete(name);
+              if (propMap.size === 0) savedInlineProps.delete(el);
+            }
+            continue;
+          }
+          const priority = typeof el.style.getPropertyPriority === "function" ? el.style.getPropertyPriority(name) : "";
+          if (!propMap) {
+            propMap = new Map();
+            savedInlineProps.set(el, propMap);
+          }
+          for (const [prop, next] of pairs) {
+            const prev = propMap.get(prop);
+            el.style.setProperty(prop, next, priority);
+            const written = el.style.getPropertyValue(prop);
+            if (prop !== name) {
+              // A per-role variant the page never had: removed again on restore
+              if (prev) prev.written = written;
+              else propMap.set(prop, { hadVal: false, written });
+            } else if (prev) {
+              prev.value = val;
+              prev.priority = priority;
+              prev.written = written;
+            } else {
+              propMap.set(prop, { hadVal: true, value: val, priority, written });
+            }
+          }
+          changed = true;
         }
         if (changed) {
           count++;
@@ -941,13 +984,6 @@
       }
     }
 
-    function isSaturatedColor(value) {
-      const c = colorEngine.parseColor(value);
-      if (!c || c.a === 0) return false;
-      const { s, l } = colorEngine.rgbToHsl(c.r, c.g, c.b);
-      return s >= 0.35 && l > 0.15 && l < 0.85;
-    }
-
     /** Icons/glyphs (small side <= 40px, or not laid out, e.g. sprite <symbol>s) use the text role. */
     function isIconLikeSvg(el, sizeCache) {
       const owner = (typeof el.closest === "function" && el.closest("svg")) || el;
@@ -963,6 +999,48 @@
       }
       sizeCache.set(owner, iconLike);
       return iconLike;
+    }
+
+    /**
+     * A neutral glyph painted over a saturated shape of the same icon (YouTube's white play triangle on its red
+     * rectangle, a white check on a blue badge) contrasts with that shape, not with the page: it keeps its color
+     * in both themes. Only SVGs that hold a saturated fill pay for the (read-phase) geometry check.
+     */
+    function isGlyphOnBrandShape(el, value, cache) {
+      const c = colorEngine.parseColor(value);
+      if (!c || colorEngine.isSaturatedColor(c)) return false; // saturated paint already keeps its color
+      const owner = typeof el.closest === "function" ? el.closest("svg") : null;
+      if (!owner) return false;
+      let shapes = cache.get(owner);
+      if (!shapes) {
+        shapes = [];
+        try {
+          for (const s of owner.querySelectorAll("[fill]")) {
+            const sc = colorEngine.parseColor(s.getAttribute("fill"));
+            if (sc && sc.a >= 0.9 && colorEngine.isSaturatedColor(sc)) shapes.push(s);
+            if (shapes.length >= 8) break;
+          }
+        } catch {
+          // Keep empty
+        }
+        cache.set(owner, shapes);
+      }
+      if (shapes.length === 0) return false;
+      let r;
+      try {
+        r = el.getBoundingClientRect();
+      } catch {
+        return false;
+      }
+      if (!r || r.width <= 0 || r.height <= 0) return false;
+      for (const s of shapes) {
+        if (s === el || s.contains(el)) continue;
+        // Painted underneath: the shape comes first in document order (4 = DOCUMENT_POSITION_FOLLOWING)
+        if (!(s.compareDocumentPosition(el) & 4)) continue;
+        const b = s.getBoundingClientRect();
+        if (r.left >= b.left - 1 && r.right <= b.right + 1 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1) return true;
+      }
+      return false;
     }
 
     /** The document gets the SVG rules from the base style; shadow roots need their own copy. */
@@ -1032,7 +1110,9 @@
       if (targets.length === 0) return;
 
       const sizeCache = new Map();
+      const brandShapes = new Map();
       const writes = [];
+      const paint = colorEngine.paintOpts(cssOpts());
       for (const el of targets) {
         if (!el || el.namespaceURI !== SVG_NS) continue;
         if (isProtectedElement(el) || isInlineIgnored(el)) {
@@ -1050,12 +1130,12 @@
           }
           const lower = value.toLowerCase();
           let next = null;
-          if (value && !SVG_SKIP_VALUES.has(lower) && !lower.startsWith("url(") && !lower.startsWith("var(")) {
-            let role = svgRoleFor(attr, isIconLikeSvg(el, sizeCache));
-            // Saturated fills in icons are brand/status colors (YouTube's red play button): they only need
-            // non-text contrast (WCAG 1.4.11, 3:1), not the text level, or red turns pink.
-            if (role === "text" && isSaturatedColor(value)) role = "ring";
-            const out = colorEngine.transformValueColors(value, role, targetTheme, cssOpts());
+          if (value && !SVG_SKIP_VALUES.has(lower) && !lower.startsWith("url(") && !lower.startsWith("var(") &&
+              !((attr === "fill" || attr === "stroke") && isGlyphOnBrandShape(el, value, brandShapes))) {
+            // Saturated colors take the "ring" (3:1) role in every paint attribute and SVG size (see
+            // isSaturatedColor in color-engine.js): logo gradients' stop-colors and artwork keep their colors too
+            const role = svgRoleFor(attr, isIconLikeSvg(el, sizeCache));
+            const out = colorEngine.transformValueColors(value, role, targetTheme, paint);
             if (out && out !== value) next = out;
           }
           if (next !== null) writes.push({ el, attr, src, next });
@@ -1282,6 +1362,28 @@
     }
 
     /**
+     * Text that cannot reach the target on its element's own opaque background moves that background (same
+     * hue) instead. Both ways are tried, keeping the text's polarity (background moves away from it) or flipping
+     * the text (background moves the other way), and the smaller background change wins: YouTube's red badge
+     * becomes a deeper red behind white text instead of pink behind black text.
+     */
+    function nudgeOwnBackground(fg, fixed, ownBg, target) {
+      const lum = (c) => colorEngine.relativeLuminance(c.r, c.g, c.b);
+      const fixedOnBg = colorEngine.compositeOver(fixed, ownBg);
+      const opposite = lum(fixedOnBg) < lum(ownBg) ? { r: 255, g: 255, b: 255, a: 1 } : { r: 0, g: 0, b: 0, a: 1 };
+      const bgL = colorEngine.rgbToHsl(ownBg.r, ownBg.g, ownBg.b).l;
+      let best = null;
+      for (const anchor of [fixedOnBg, opposite]) {
+        const bg = colorEngine.ensureContrast(ownBg, anchor, target);
+        const text = colorEngine.ensureContrast(fg, bg, target);
+        if (colorEngine.effectiveContrast(text, bg) < target) continue;
+        const delta = Math.abs(colorEngine.rgbToHsl(bg.r, bg.g, bg.b).l - bgL);
+        if (!best || delta < best.delta) best = { bg, text, delta };
+      }
+      return best;
+    }
+
+    /**
      * Two-phase (pure read pass -> batched write pass) WCAG auto-contrast pass (AA or AAA, size-aware)
      * to prevent forced synchronous layout thrashing.
      */
@@ -1411,11 +1513,10 @@
           // background's lightness (same hue) until the recolored text meets the target.
           const ownBg = colorEngine.parseColor(cs.backgroundColor);
           if (ownBg && ownBg.a >= 0.99 && !isInput) {
-            const nudged = colorEngine.ensureContrast(ownBg, colorEngine.compositeOver(fixed, ownBg), target);
-            const textOnNudged = colorEngine.ensureContrast(fg, nudged, target);
-            if (colorEngine.effectiveContrast(textOnNudged, nudged) >= target) {
-              formattedBg = colorEngine.formatColor(nudged);
-              pendingWrites.push({ el, isInput, formatted: colorEngine.formatColor(textOnNudged), formattedBg });
+            const nudge = nudgeOwnBackground(fg, fixed, ownBg, target);
+            if (nudge) {
+              formattedBg = colorEngine.formatColor(nudge.bg);
+              pendingWrites.push({ el, isInput, formatted: colorEngine.formatColor(nudge.text), formattedBg });
               continue;
             }
           }

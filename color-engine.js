@@ -116,6 +116,18 @@
   const RING_CONTRAST = 3.0;
   // Max alpha for a black background treated as a subtle tint (swapped to white in dark mode) rather than a scrim
   const TINT_MAX_ALPHA = 0.25;
+  // Light target: a dark translucent overlay stays dark only when it is a modal scrim. Scrims are authored in
+  // pure black (Material, MUI, Tailwind black/50) or, at moderate alpha, a tinted near-black. A near-black tinted
+  // with the theme's surface color above that alpha is a frosted surface (YouTube's rgba(15,15,15,0.8) top bar, #22).
+  const SCRIM_PURE_BLACK_MAX = 8;
+  const SCRIM_TINTED_MAX_ALPHA = 0.6;
+  // Light target: dark text lands near #171717 (see the text role), so vivid accent backgrounds are lifted until
+  // that text reads on them at AA instead of being folded into a pastel.
+  const LIGHT_TARGET_TEXT_RGB = { r: 23, g: 23, b: 23, a: 1 };
+  const ACCENT_TEXT_CONTRAST = 4.5;
+  const ACCENT_MIN_CHROMA = 96;
+  // SVG paint properties: saturated colors in them are brand, status or artwork colors (see isSaturatedColor)
+  const SVG_PAINT_PROPS = new Set(["fill", "stroke", "stop-color", "flood-color"]);
 
   const MIN_CUSTOM_CONTRAST = 3.0;
   const MAX_CUSTOM_CONTRAST = 18.0; // ~pure white (or black) text on the engine's canvas
@@ -553,16 +565,34 @@
     return x + (y - x) * w;
   }
 
+  /**
+   * A saturated color that is neither near-black nor a pastel. In SVG paint (fill/stroke/stop-color/flood-color)
+   * this is a brand, status or artwork color (YouTube's red play button, Reddit's #ff4500 logo): it only needs
+   * non-text contrast (WCAG 1.4.11, 3:1), not the text level, or red turns pink and orange turns brown.
+   */
+  function isSaturatedColor(rgba) {
+    if (!rgba || rgba.a === 0) return false;
+    const { s, l } = rgbToHsl(rgba.r, rgba.g, rgba.b);
+    return s >= 0.35 && l > 0.15 && l < 0.85;
+  }
+
+  /** opts for transformValueColors on SVG paint: saturated colors use the "ring" (3:1) role. */
+  function paintOpts(opts) {
+    return Object.assign({}, opts, { paint: true });
+  }
+
   function transformColor(rgba, role, targetTheme, opts) {
     if (!rgba) return null;
     if (rgba.a === 0) return rgba;
     const { h, s, l } = rgbToHsl(rgba.r, rgba.g, rgba.b);
     const a = rgba.a;
     const textTarget = (opts && opts.textContrast) || DEFAULT_TEXT_CONTRAST;
+    const maxChannel = Math.max(rgba.r, rgba.g, rgba.b);
+    const chroma = maxChannel - Math.min(rgba.r, rgba.g, rgba.b);
     // Near-black/near-white tints report inflated HSL saturation (#101418 is "20%" saturated), so text
     // neutrality is judged by chroma too. Neutral text is mirrored to a near-white/near-black like native
     // dark themes do, instead of being lifted only to the bare contrast threshold (a dull slate gray).
-    const neutralText = s < 0.15 || Math.max(rgba.r, rgba.g, rgba.b) - Math.min(rgba.r, rgba.g, rgba.b) < 24;
+    const neutralText = s < 0.15 || chroma < 24;
 
     // "ring" (outline / focus indicators): non-text contrast (WCAG 1.4.11, 3:1), preserving subtle low-alpha rings
     if (role === "ring") {
@@ -640,9 +670,16 @@
 
     // targetTheme === "light"
     if (role === "bg") {
-      // Keep dark translucent modal scrims dark instead of turning them into white fog behind dialogs
-      if (l < 0.15 && s < 0.15 && a >= 0.3 && a < 0.9) {
+      // Keep dark translucent modal scrims dark instead of turning them into white fog behind dialogs.
+      // A tinted near-black above SCRIM_TINTED_MAX_ALPHA is a frosted surface and folds like any panel.
+      if (l < 0.15 && s < 0.15 && a >= 0.3 && a < 0.9 &&
+          (maxChannel <= SCRIM_PURE_BLACK_MAX || a <= SCRIM_TINTED_MAX_ALPHA)) {
         return rgba;
+      }
+      // Vivid accents (badges, buttons: Reddit's #d93900 notification badge) keep their hue and saturation
+      // instead of folding into a pastel; they only get light enough for the flipped dark text to read on them.
+      if (a >= 0.9 && l >= 0.3 && l < 0.58 && s >= 0.5 && chroma >= ACCENT_MIN_CHROMA) {
+        return ensureContrast(rgba, LIGHT_TARGET_TEXT_RGB, ACCENT_TEXT_CONTRAST);
       }
       // Dark surfaces fold to light ones, handing over to "keep as is" across 0.42..0.58
       if (l < 0.58) {
@@ -727,13 +764,41 @@
       }
       const parsed = parseColor(token);
       if (!parsed) return token;
-      const next = transformColor(parsed, role, targetTheme, opts);
+      const tokenRole = opts && opts.paint && isSaturatedColor(parsed) ? "ring" : role;
+      const next = transformColor(parsed, tokenRole, targetTheme, opts);
       if (!next) return token;
       const formatted = formatColor(next);
       if (formatted !== lower) changed = true;
       return formatted;
     });
     return changed ? out : value;
+  }
+
+  // Bare channel triplets ("12, 16, 20" / "255 255 255") that pages wrap as rgb(var(--x)) or rgba(var(--x), a)
+  // (Instagram's --ig-*, Bootstrap 5's --bs-*-rgb). Anchored with bounded repeats: no backtracking blow-up.
+  const CHANNEL_TRIPLET_RE = /^(\d{1,3})\s*([,\s])\s*(\d{1,3})\s*\2\s*(\d{1,3})$/;
+
+  function parseChannelTriplet(val) {
+    const m = CHANNEL_TRIPLET_RE.exec(val.trim());
+    if (!m) return null;
+    const r = Number(m[1]);
+    const g = Number(m[3]);
+    const b = Number(m[4]);
+    if (r > 255 || g > 255 || b > 255) return null;
+    return { color: { r, g, b, a: 1 }, sep: m[2] === "," ? ", " : " " };
+  }
+
+  /** New triplet text for a channel-triplet custom property, or null when it is left alone. */
+  function transformChannelTriplet(propLower, triplet, targetTheme, opts) {
+    // Only a name that says what the color is for: bare number triplets are also offsets, ratios and so on
+    const role = customPropertyNameRole(propLower);
+    if (!role) return null;
+    const next = transformColor(triplet.color, role, targetTheme, opts);
+    if (!next) return null;
+    const { r, g, b } = triplet.color;
+    const before = [r, g, b].join(triplet.sep);
+    const after = [next.r, next.g, next.b].map((n) => clamp(Math.round(n), 0, 255)).join(triplet.sep);
+    return after !== before ? after : null;
   }
 
   function extractFirstColorFromValue(value, depth = 0) {
@@ -778,7 +843,7 @@
   // gives no hint, so the role is guessed from the color's lightness).
   const NAME_ROLE_PATTERNS = [
     // daisyUI: "--color-base-100" is its surface scale and "--color-*-content" the text drawn on a color
-    ["bg", /bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|raised|layer|(?<=colou?r[-_])base[-_]?\d+/g],
+    ["bg", /bg|background|surface|canvas|panel|card|sheet|overlay|backdrop|scrim|header|footer|sidebar|menu|modal|dialog|popover|chip|pill|raised|layer|(?<=colou?r[-_])base[-_]?\d+/g],
     ["border", /border|divider|outline|stroke|ring|separator|shadow|hairline|line/g],
     ["text", /text|fg|foreground|ink|link|heading|title|label|icon|placeholder|(?<=colou?r[-_][\w-]*)content/g],
   ];
@@ -790,6 +855,7 @@
   // Material's "--md-sys-color-on-surface" / "--on-background": a color drawn ON that surface, i.e. a
   // foreground. "on-hover" / "on-focus" are states, not surfaces.
   const ON_SURFACE_RE = /[-_]on[-_](?!(?:hover|focus|active|press|click|select|check|open|disabled)(?![a-z]))/;
+  const MEDIA_SURFACE_NAME_RE = /[-_](?:on|over)[-_](?:media|image|img|photo|video)(?![a-z])/i;
 
   function customPropertyNameRole(propName) {
     // "size" must end a word: a bare substring match also hit "--color-emphasized" (Wikipedia's heading
@@ -797,6 +863,8 @@
     if (/(?:^--.*(?:static|fixed|constant|always|brand-white|brand-black|font|family|anim|transition|duration|spacing|radius|size(?![a-z])|z-index))/i.test(propName)) {
       return null;
     }
+    // Colors drawn over photos/video (Instagram's --ig-text-on-media) must keep contrast with the media, not the page
+    if (MEDIA_SURFACE_NAME_RE.test(propName)) return null;
     let name = propName.toLowerCase();
     // Only the part before "on-" names what this color is ("--border-on-dark" is a border); with nothing
     // there it is the foreground of that surface.
@@ -850,6 +918,38 @@
     return "border";
   }
 
+  /**
+   * Rewrites one custom property definition (from a stylesheet or an inline style="--x: …"). Returns
+   * [[name, value], ...] with the property itself first (possibly unchanged) and then any per-role variants,
+   * or null when nothing changes.
+   */
+  function transformCustomProperty(prop, val, targetTheme, opts) {
+    const propLower = prop.toLowerCase();
+    // A scrim variable is a dimming overlay: a light-theme light scrim (Drive's --gm3-sys-color-scrim: #e8e8e8)
+    // folds dark like a background, but in a light target a scrim stays as authored rather than turning to fog.
+    if (targetTheme === "light" && /scrim/.test(propLower)) return null;
+    const triplet = parseChannelTriplet(val);
+    if (triplet) {
+      const next = transformChannelTriplet(propLower, triplet, targetTheme, opts);
+      return next === null ? null : [[prop, next]];
+    }
+    if (!isColorLikeCustomPropValue(val)) return null;
+    const sample = extractFirstColorFromValue(val);
+    if (!sample) return null;
+    const role = inferCustomPropertyRole(propLower, sample, targetTheme);
+    if (!role) return null;
+    const nextVal = transformValueColors(val, role, targetTheme, opts);
+    const pairs = [[prop, nextVal]];
+    if (customPropertyNameRole(propLower) === undefined && !propLower.startsWith("--dark-inverter-")) {
+      for (const variantRole of ["bg", "text"]) {
+        if (variantRole === role) continue;
+        const variantVal = transformValueColors(val, variantRole, targetTheme, opts);
+        if (variantVal !== nextVal) pairs.push([roleVariantName(prop, variantRole), variantVal]);
+      }
+    }
+    return nextVal !== val || pairs.length > 1 ? pairs : null;
+  }
+
   function transformSingleDeclaration(rawDecl, targetTheme, opts) {
     const colonIdx = rawDecl.indexOf(":");
     if (colonIdx === -1) return null;
@@ -866,20 +966,11 @@
     }
 
     if (propLower.startsWith("--")) {
-      if (!isColorLikeCustomPropValue(val)) return null;
-      const sample = extractFirstColorFromValue(val);
-      if (!sample) return null;
-      const role = inferCustomPropertyRole(propLower, sample, targetTheme);
-      if (!role) return null;
-      const nextVal = transformValueColors(val, role, targetTheme, opts);
-      const decls = nextVal !== val ? [`${prop}: ${nextVal}${important};`] : [];
-      if (customPropertyNameRole(propLower) === undefined && !propLower.startsWith("--dark-inverter-")) {
-        for (const variantRole of ["bg", "text"]) {
-          if (variantRole === role) continue;
-          const variantVal = transformValueColors(val, variantRole, targetTheme, opts);
-          if (variantVal !== nextVal) decls.push(`${roleVariantName(prop, variantRole)}: ${variantVal}${important};`);
-        }
-      }
+      const pairs = transformCustomProperty(prop, val, targetTheme, opts);
+      if (!pairs) return null;
+      const decls = pairs
+        .filter(([name, v]) => name !== prop || v !== val)
+        .map(([name, v]) => `${name}: ${v}${important};`);
       return decls.length ? decls.join(" ") : null;
     }
 
@@ -899,7 +990,7 @@
       return transformed ? `background-color: ${formatColor(transformed)}${important};` : null;
     }
 
-    const nextVal = transformValueColors(val, role, targetTheme, opts);
+    const nextVal = transformValueColors(val, role, targetTheme, SVG_PAINT_PROPS.has(propLower) ? paintOpts(opts) : opts);
     return nextVal !== val ? `${propLower}: ${nextVal}${important};` : null;
   }
 
@@ -1020,8 +1111,11 @@
     contrastTargetFor,
     stylesheetTextContrast,
     ensureContrast,
+    isSaturatedColor,
+    paintOpts,
     transformColor,
     transformValueColors,
+    transformCustomProperty,
     transformCssText,
   };
 });
