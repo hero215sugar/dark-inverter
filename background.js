@@ -200,8 +200,6 @@ function isPrivateOrLoopbackHost(hostname) {
   return false;
 }
 
-const MAX_FETCH_REDIRECTS = 5;
-
 function cancelResponseBody(res) {
   try {
     if (res && res.body && typeof res.body.cancel === "function") {
@@ -213,47 +211,31 @@ function cancelResponseBody(res) {
 }
 
 /**
- * Fetches url with manual redirect handling so every redirect hop is verified against
- * isFetchTargetAllowed BEFORE the request is sent (prevents blind SSRF and status-code oracles).
+ * Fetches url and refuses every redirect. With redirect: "manual" the browser hands back an opaque
+ * "opaqueredirect" response (status 0, no readable Location header), so the next hop can never be
+ * checked against isFetchTargetAllowed before it is requested. "follow" would send that request
+ * first and check afterwards (blind SSRF). A stylesheet or icon behind a redirect is therefore
+ * left unthemed / unclassified rather than fetched.
  */
-async function fetchWithSafeRedirects(url, tabUrl, controller, label) {
-  let currentUrl = url;
-  for (let hop = 0; hop <= MAX_FETCH_REDIRECTS; hop++) {
-    if (!isFetchTargetAllowed(currentUrl, tabUrl)) {
-      return { ok: false, error: hop === 0 ? `Blocked ${label} URL.` : `Blocked redirected ${label} URL.` };
-    }
-    const res = await fetch(currentUrl, {
-      credentials: "omit",
-      redirect: "manual",
-      signal: controller ? controller.signal : undefined,
-    });
-    // Guard against environments/stubs that still report a redirected res.url
-    if (res.url && !isFetchTargetAllowed(res.url, tabUrl)) {
-      cancelResponseBody(res);
-      return { ok: false, error: `Blocked redirected ${label} URL.` };
-    }
-    const status = res.status;
-    if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
-      const location =
-        res.headers && typeof res.headers.get === "function" ? res.headers.get("location") : null;
-      cancelResponseBody(res);
-      if (!location || hop === MAX_FETCH_REDIRECTS) {
-        return { ok: false, error: `Blocked redirected ${label} URL.` };
-      }
-      try {
-        currentUrl = new URL(location, currentUrl).href;
-      } catch {
-        return { ok: false, error: `Blocked redirected ${label} URL.` };
-      }
-      continue;
-    }
-    if (res.type === "opaqueredirect") {
-      cancelResponseBody(res);
-      return { ok: false, error: `Blocked redirected ${label} URL.` };
-    }
-    return { ok: true, res, finalUrl: res.url || currentUrl };
+async function fetchWithoutRedirects(url, tabUrl, controller, label) {
+  if (!isFetchTargetAllowed(url, tabUrl)) {
+    return { ok: false, error: `Blocked ${label} URL.` };
   }
-  return { ok: false, error: `Too many redirects for ${label}.` };
+  const res = await fetch(url, {
+    credentials: "omit",
+    redirect: "manual",
+    signal: controller ? controller.signal : undefined,
+  });
+  // A redirect is opaque in browsers; also catch a readable 3xx or a changed res.url (test stubs)
+  if (
+    res.type === "opaqueredirect" ||
+    (res.status >= 300 && res.status < 400) ||
+    (res.url && !isFetchTargetAllowed(res.url, tabUrl))
+  ) {
+    cancelResponseBody(res);
+    return { ok: false, error: `Blocked redirected ${label} URL.` };
+  }
+  return { ok: true, res, finalUrl: res.url || url };
 }
 
 function isFetchTargetAllowed(targetUrl, tabUrl) {
@@ -333,8 +315,8 @@ function bytesToBase64(bytes) {
   return btoa(bin);
 }
 
-/** Same SSRF guards as fetchExternalStylesheet: http(s) only, no private/loopback targets before or
- *  after redirects, no cookies, image MIME allowlist, streamed size cap. */
+/** Same SSRF guards as fetchExternalStylesheet: http(s) only, no private/loopback targets, redirects
+ *  refused, no cookies, image MIME allowlist, streamed size cap. */
 async function fetchImageForClassification(url, tabUrl) {
   if (!isFetchTargetAllowed(url, tabUrl)) {
     return { ok: false, error: "Blocked image URL." };
@@ -342,7 +324,7 @@ async function fetchImageForClassification(url, tabUrl) {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS) : null;
   try {
-    const fetched = await fetchWithSafeRedirects(url, tabUrl, controller, "image");
+    const fetched = await fetchWithoutRedirects(url, tabUrl, controller, "image");
     if (!fetched.ok) return fetched;
     const { res } = fetched;
     if (!res.ok) {
@@ -390,7 +372,7 @@ async function fetchExternalStylesheet(url, tabUrl) {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), CSS_FETCH_TIMEOUT_MS) : null;
   try {
-    const fetched = await fetchWithSafeRedirects(url, tabUrl, controller, "stylesheet");
+    const fetched = await fetchWithoutRedirects(url, tabUrl, controller, "stylesheet");
     if (!fetched.ok) return fetched;
     const { res, finalUrl } = fetched;
     if (!res.ok) {

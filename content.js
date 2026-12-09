@@ -3,6 +3,14 @@
   "use strict";
 
   if (window !== window.top) return;
+
+  // An extension reload/update leaves the previous copy running, orphaned (chrome.runtime.id gone),
+  // while background.js injects a fresh one (syncAllTabs). Two engines would transform the same inline
+  // styles twice, so a newcomer first asks any orphan to tear itself down. DOM events cross isolated
+  // worlds; a live instance (a duplicate injection) ignores the request and keeps the page.
+  const TAKEOVER_EVENT = "dark-inverter-takeover";
+  document.dispatchEvent(new CustomEvent(TAKEOVER_EVENT));
+
   if (window.__darkInverterContentLoaded) return;
   window.__darkInverterContentLoaded = true;
 
@@ -12,7 +20,11 @@
   const dynamicApi = globalThis.DarkInverterDynamic;
   const siteFixesApi = globalThis.DarkInverterSiteFixes;
   const iconsApi = globalThis.DarkInverterIcons;
-  if (!matcher || !dom) return;
+  if (!matcher || !dom) {
+    // Nothing below will ever clear the white-flash shield preload.js set
+    document.documentElement.removeAttribute("data-dark-inverter-preload");
+    return;
+  }
 
   const NON_VISUAL_TAGS = new Set([
     "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "META", "LINK", "TITLE", "HEAD",
@@ -1127,6 +1139,32 @@
 
   window.addEventListener("popstate", onPossibleUrlChange);
   window.addEventListener("hashchange", onPossibleUrlChange);
+
+  function isExtensionContextAlive() {
+    try {
+      return Boolean(chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
+  // See TAKEOVER_EVENT: runs synchronously inside the newcomer's dispatchEvent, so this copy has
+  // restored the page before the new one reads it.
+  function onTakeoverRequest() {
+    if (isExtensionContextAlive()) return;
+    document.removeEventListener(TAKEOVER_EVENT, onTakeoverRequest);
+    window.removeEventListener("popstate", onPossibleUrlChange);
+    window.removeEventListener("hashchange", onPossibleUrlChange);
+    syncSeq++; // drop any in-flight syncFromStorage result
+    clearPreloadShield();
+    if (currentMode === "invert") disableInvertMode();
+    else if (currentMode === "dynamic") disableDynamicMode();
+    currentMode = "off";
+    removeSiteFixStyle();
+    // Same window object when the isolated world is reused: let the newcomer past its load guard
+    window.__darkInverterContentLoaded = false;
+  }
+  document.addEventListener(TAKEOVER_EVENT, onTakeoverRequest);
 
   if (document.readyState === "loading") {
     document.addEventListener(
